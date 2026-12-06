@@ -18,15 +18,19 @@ The project contains a React/Vite dashboard in `frontend/` and a FastAPI API in 
 │   │   ├── models.py
 │   │   └── rag.py
 │   └── tests/
+│       ├── test_database.py
 │       ├── test_datasets.py
+│       ├── test_main.py
 │       └── test_rag.py
 ├── frontend/
 │   ├── .env.example
 │   ├── package.json
+│   ├── vercel.json
 │   └── src/
 │       ├── App.jsx
 │       └── services/
 │           └── api.js
+├── render.yaml
 └── README.md
 ```
 
@@ -42,7 +46,7 @@ npm run dev
 
 Vite prints the local URL after startup. Build with `npm run build`. The API client defaults to `http://127.0.0.1:8001`; `frontend/.env.example` can be copied to `frontend/.env` to override `VITE_API_BASE_URL`.
 
-The existing dashboard supports CSV, XLSX, and XLS files up to 10 MB. Uploads are parsed in memory with Pandas and return a preview, metrics, and an AI-index status. Reports and exact revenue, units, category, product, city, and date calculations are derived from the uploaded file. The dashboard design and upload flow are unchanged.
+The existing dashboard supports CSV, XLSX, and XLS files up to 10 MB. Uploads are parsed in memory with Pandas, saved under `UPLOAD_STORAGE_DIRECTORY`, and return a preview, metrics, and an AI-index status. Reports and exact revenue, units, category, product, city, and date calculations are derived from the uploaded file. The dashboard design and upload flow are unchanged.
 
 ## Backend setup
 
@@ -55,15 +59,19 @@ py -3 -m venv backend\.venv
 backend\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
 ```
 
-Set up `backend/.env` locally. If it does not exist, copy `backend/.env.example`; if it already exists, preserve its current contents and add the required settings without replacing secrets:
+Set up `backend/.env` locally. If it does not exist, copy [backend/.env.example](./backend/.env.example); if it already exists, preserve its current contents and add the required settings without replacing secrets:
 
 ```text
 MYSQL_HOST=127.0.0.1
 MYSQL_PORT=3306
+MYSQL_DATABASE=ai_data_analyst
 MYSQL_USER=root
 MYSQL_PASSWORD=your_local_mysql_password
+MYSQL_CREATE_DATABASE=true
+CORS_ORIGINS=http://localhost:5173,http://127.0.0.1:5173
 GROQ_API_KEY=your_groq_api_key
 CHROMA_PERSIST_DIRECTORY=chroma_data
+UPLOAD_STORAGE_DIRECTORY=uploads
 ```
 
 Never put either credential in frontend files or commit `.env`. The checked-in example contains placeholders only. `.gitignore` excludes environment files and the local Chroma index.
@@ -75,6 +83,47 @@ backend\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --rel
 ```
 
 Health checks are `http://127.0.0.1:8001/health` and `http://127.0.0.1:8001/db/health`; API docs are at `http://127.0.0.1:8001/docs`. CORS permits the local React development origins on port 5173. The backend creates the configured MySQL database and existing tables at startup.
+
+## Production deployment
+
+The repository includes a Render Blueprint in [render.yaml](./render.yaml) and Vercel configuration in [frontend/vercel.json](./frontend/vercel.json). Deployment is not automatic: connect the repository to each provider and configure the required environment variables.
+
+### Render backend
+
+1. Create a Render Web Service from this repository using the Blueprint. The service uses `backend/` as its root, installs `backend/requirements.txt`, starts Uvicorn on Render's `$PORT`, and checks `/health`.
+2. Attach a paid Render persistent disk mounted at `/var/data`. The Blueprint allocates 10 GB and points both ChromaDB and uploaded dataset files to subdirectories on that disk. Render's service filesystem is otherwise ephemeral. The disk is attached to one service instance; do not scale this disk-backed service horizontally without migrating storage to a shared service.
+3. Use an already-created managed MySQL database and set the variables listed below. `MYSQL_CREATE_DATABASE=false` skips `CREATE DATABASE`; startup still connects to `MYSQL_DATABASE` and creates the existing SQLAlchemy tables there. Ensure the provider allows connections from Render and configure its required TLS/network settings.
+4. Set `CORS_ORIGINS` to the exact Vercel production origin, plus any stable preview or custom-domain origins that need access. Separate origins with commas and do not include trailing slashes.
+
+Required Render environment variables:
+
+| Variable | Value |
+| --- | --- |
+| `MYSQL_HOST` | Managed MySQL host |
+| `MYSQL_PORT` | Managed MySQL port, commonly `3306` |
+| `MYSQL_DATABASE` | Existing database name |
+| `MYSQL_USER` | Database user |
+| `MYSQL_PASSWORD` | Database password; enter in Render's environment settings |
+| `MYSQL_CREATE_DATABASE` | `false` for managed MySQL |
+| `GROQ_API_KEY` | Groq API key; enter in Render's environment settings |
+| `CORS_ORIGINS` | Comma-separated Vercel site origins |
+| `CHROMA_PERSIST_DIRECTORY` | `/var/data/chroma` |
+| `UPLOAD_STORAGE_DIRECTORY` | `/var/data/uploads` |
+
+Render supplies `PORT`; do not set it manually. The local default for `MYSQL_CREATE_DATABASE` is `true`, preserving the existing local database-creation behavior. Set it to `false` only when the target database already exists and the MySQL account cannot create databases.
+
+### Vercel frontend
+
+1. Import the repository into Vercel and set **Root Directory** to `frontend`.
+2. Use `npm run build` as the build command and `dist` as the output directory; these are defined in the Vercel configuration. The rewrite serves the React SPA for deep links.
+3. Add `VITE_API_BASE_URL` in Vercel's project environment settings for Production (and Preview if used), set to the Render API origin, for example `https://your-service.onrender.com` with no trailing slash. Production builds intentionally have no localhost API fallback.
+4. Add the deployed Vercel origin to Render's `CORS_ORIGINS`, then redeploy the backend if it changes.
+
+The Vite development server retains its localhost API default. `VITE_API_BASE_URL` is embedded into the frontend at build time; it is a public API URL, not a place for credentials. Never put database or Groq secrets in Vercel variables prefixed with `VITE_`.
+
+### Persistent uploads and ChromaDB
+
+Uploads are stored as files under `UPLOAD_STORAGE_DIRECTORY` and their metadata remains in the existing MySQL table. ChromaDB writes its index under `CHROMA_PERSIST_DIRECTORY`. On Render, both must point inside the attached persistent disk as shown above; otherwise those files are lost when an instance is replaced. Back up managed MySQL and the Render disk independently. The current frontend does not restore a selected dataset into the chat after a browser refresh; the persisted files remain on the backend disk, but reopening datasets in the UI would require a separate dataset-list/restore feature.
 
 ### Groq and RAG behavior
 

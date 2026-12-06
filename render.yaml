@@ -1,0 +1,33 @@
+services:
+  - type: web
+    name: clarity-ai-data-analyst-api
+    runtime: python
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    disk:
+      name: clarity-data
+      mountPath: /var/data
+      sizeGB: 10
+    envVars:
+      - key: MYSQL_HOST
+        sync: false
+      - key: MYSQL_PORT
+        sync: false
+      - key: MYSQL_DATABASE
+        sync: false
+      - key: MYSQL_USER
+        sync: false
+      - key: MYSQL_PASSWORD
+        sync: false
+      - key: MYSQL_CREATE_DATABASE
+        value: "false"
+      - key: GROQ_API_KEY
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false
+      - key: CHROMA_PERSIST_DIRECTORY
+        value: /var/data/chroma
+      - key: UPLOAD_STORAGE_DIRECTORY
+        value: /var/data/uploads

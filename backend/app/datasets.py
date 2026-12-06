@@ -1,11 +1,13 @@
-import logging
 import hashlib
+import logging
 import math
+import os
 import re
+import tempfile
 import zipfile
 from datetime import date
 from io import BytesIO
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 import pandas as pd
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
@@ -30,6 +32,15 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/datasets", tags=["datasets"])
 
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+configured_upload_path = Path(
+    os.getenv("UPLOAD_STORAGE_DIRECTORY", "uploads").strip() or "uploads"
+)
+UPLOAD_STORAGE_DIRECTORY = (
+    configured_upload_path
+    if configured_upload_path.is_absolute()
+    else BACKEND_DIR / configured_upload_path
+)
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 MAX_EXCEL_UNCOMPRESSED_BYTES = 100 * 1024 * 1024
 MAX_EXCEL_ARCHIVE_FILES = 1000
@@ -356,7 +367,7 @@ def _revenue_over_time(
 
 def _read_uploaded_dataset(
     file: UploadFile,
-) -> tuple[str, str, pd.DataFrame, str]:
+) -> tuple[str, str, pd.DataFrame, str, bytes]:
     filename = _safe_filename(file.filename)
     extension = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
     if extension not in {"csv", "xlsx", "xls"}:
@@ -376,7 +387,68 @@ def _read_uploaded_dataset(
 
     frame = _read_dataset(content, extension, filename)
     frame.columns = _unique_column_names(frame.columns)
-    return filename, extension, frame, hashlib.sha256(content).hexdigest()
+    return filename, extension, frame, hashlib.sha256(content).hexdigest(), content
+
+
+def _dataset_storage_path(dataset_id: int) -> Path:
+    return UPLOAD_STORAGE_DIRECTORY / f"dataset_{dataset_id}.upload"
+
+
+def _persist_dataset_content(dataset_id: int, content: bytes) -> Path:
+    storage_path = _dataset_storage_path(dataset_id)
+    temporary_path: Path | None = None
+    try:
+        storage_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            prefix=f".dataset_{dataset_id}_",
+            suffix=".tmp",
+            dir=storage_path.parent,
+            delete=False,
+        ) as temporary_file:
+            temporary_path = Path(temporary_file.name)
+            temporary_file.write(content)
+            temporary_file.flush()
+            os.fsync(temporary_file.fileno())
+        os.replace(temporary_path, storage_path)
+    except OSError as exc:
+        if temporary_path is not None:
+            try:
+                temporary_path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                logger.exception("Could not remove temporary dataset upload")
+        logger.exception("Could not persist uploaded dataset %s", dataset_id)
+        raise HTTPException(
+            status_code=503,
+            detail="The uploaded dataset could not be saved to persistent storage.",
+        ) from exc
+    return storage_path
+
+
+def _remove_dataset_content(dataset_id: int) -> bool:
+    try:
+        _dataset_storage_path(dataset_id).unlink()
+        return True
+    except FileNotFoundError:
+        return True
+    except OSError:
+        logger.exception("Could not remove dataset upload %s", dataset_id)
+        return False
+
+
+def _read_persisted_dataset_content(dataset_id: int) -> bytes | None:
+    try:
+        return _dataset_storage_path(dataset_id).read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        logger.exception("Could not read persisted dataset %s", dataset_id)
+        raise HTTPException(
+            status_code=503,
+            detail="The existing dataset file could not be read from persistent storage.",
+        ) from exc
 
 
 def _context_cell(value: object) -> str:
@@ -994,7 +1066,7 @@ def upload_dataset(
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
 ) -> DatasetUploadResponse:
-    filename, extension, frame, source_fingerprint = _read_uploaded_dataset(file)
+    filename, extension, frame, source_fingerprint, content = _read_uploaded_dataset(file)
     column_names = list(frame.columns)
     preview_rows = _preview_rows(frame)
     analysis = _analyze_dataset(frame)
@@ -1019,14 +1091,46 @@ def upload_dataset(
             column_count=len(column_names),
         )
         db.add(dataset)
-        db.commit()
-        db.refresh(dataset)
+        db.flush()
     except SQLAlchemyError as exc:
         db.rollback()
         logger.exception("Could not save uploaded dataset metadata")
         raise HTTPException(
             status_code=503,
             detail="The dataset was analyzed, but its metadata could not be saved.",
+        ) from exc
+
+    try:
+        _persist_dataset_content(dataset.id, content)
+    except HTTPException:
+        db.rollback()
+        raise
+
+    try:
+        db.commit()
+    except SQLAlchemyError as exc:
+        db.rollback()
+        try:
+            if db.get(UploadedDataset, dataset.id) is None:
+                _remove_dataset_content(dataset.id)
+        except SQLAlchemyError:
+            logger.exception(
+                "Could not verify dataset metadata after a failed commit; "
+                "retaining its persistent file"
+            )
+        logger.exception("Could not save uploaded dataset metadata")
+        raise HTTPException(
+            status_code=503,
+            detail="The dataset was analyzed, but its metadata could not be saved.",
+        ) from exc
+
+    try:
+        db.refresh(dataset)
+    except SQLAlchemyError as exc:
+        logger.exception("Could not refresh saved dataset metadata")
+        raise HTTPException(
+            status_code=503,
+            detail="The dataset was saved, but its metadata could not be refreshed.",
         ) from exc
 
     rag_status = "ready"
@@ -1095,7 +1199,8 @@ def reindex_dataset(
     if dataset is None:
         raise HTTPException(status_code=404, detail="Dataset not found.")
 
-    filename, extension, frame, source_fingerprint = _read_uploaded_dataset(file)
+    filename, extension, frame, source_fingerprint, content = _read_uploaded_dataset(file)
+    previous_content = _read_persisted_dataset_content(dataset_id)
     analysis = _analyze_dataset(frame)
     context_documents, context_truncated = _dataset_context_chunks(
         frame,
@@ -1112,6 +1217,7 @@ def reindex_dataset(
     except RAGServiceError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
+    _persist_dataset_content(dataset_id, content)
     try:
         dataset.original_filename = filename
         dataset.file_type = extension
@@ -1121,13 +1227,28 @@ def reindex_dataset(
         db.commit()
     except SQLAlchemyError as exc:
         db.rollback()
+        storage_restored = True
+        try:
+            if previous_content is None:
+                storage_restored = _remove_dataset_content(dataset_id)
+            else:
+                _persist_dataset_content(dataset_id, previous_content)
+        except HTTPException:
+            storage_restored = False
+            logger.exception(
+                "Could not restore the previous file for dataset %s",
+                dataset_id,
+            )
         logger.exception("Vector index was updated but dataset metadata could not be saved")
+        detail = (
+            "The vector index was updated, but MySQL metadata could not be saved. "
+            "Retry indexing before continuing the conversation."
+        )
+        if not storage_restored:
+            detail += " The previous persistent upload could not be restored."
         raise HTTPException(
             status_code=503,
-            detail=(
-                "The vector index was updated, but MySQL metadata could not be saved. "
-                "Retry indexing before continuing the conversation."
-            ),
+            detail=detail,
         ) from exc
 
     rag_status = "partial" if index_result.truncated else "ready"
@@ -1174,7 +1295,7 @@ def ask_dataset(
     question: str = Form(..., min_length=1, max_length=500),
     db: Session = Depends(get_db),
 ) -> DatasetQuestionResponse:
-    filename, _, frame, source_fingerprint = _read_uploaded_dataset(file)
+    filename, _, frame, source_fingerprint, _ = _read_uploaded_dataset(file)
     normalized_question = question.strip()
     if not normalized_question:
         raise HTTPException(status_code=400, detail="Enter a question about the dataset.")

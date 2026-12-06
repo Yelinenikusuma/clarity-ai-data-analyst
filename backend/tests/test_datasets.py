@@ -1,12 +1,15 @@
 import unittest
 from datetime import date, timedelta
 from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import pandas as pd
 from fastapi import HTTPException, UploadFile
 from app.main import app
 from sqlalchemy import create_engine, func, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -15,6 +18,7 @@ from app.datasets import (
     DEMO_USER_EMAIL,
     MAX_UPLOAD_BYTES,
     _answer_dataset_question,
+    _dataset_storage_path,
     ask_dataset,
     remove_dataset_index,
     reindex_dataset,
@@ -30,6 +34,14 @@ from app.rag import (
 
 class DatasetUploadTests(unittest.TestCase):
     def setUp(self) -> None:
+        self.upload_storage = TemporaryDirectory()
+        self.addCleanup(self.upload_storage.cleanup)
+        storage_patch = patch(
+            "app.datasets.UPLOAD_STORAGE_DIRECTORY",
+            Path(self.upload_storage.name),
+        )
+        storage_patch.start()
+        self.addCleanup(storage_patch.stop)
         self.engine = create_engine(
             "sqlite://",
             connect_args={"check_same_thread": False},
@@ -65,9 +77,10 @@ class DatasetUploadTests(unittest.TestCase):
         self.assertIn("/datasets/{dataset_id}/index", app.openapi()["paths"])
 
     def test_csv_upload_returns_preview_and_persists_metadata(self) -> None:
+        content = b"order_id,revenue\nA-1,12.5\nB-2,20\n"
         result = self.upload(
             r"..\..\orders.csv",
-            b"order_id,revenue\nA-1,12.5\nB-2,20\n",
+            content,
         )
 
         self.assertEqual(result.original_filename, "orders.csv")
@@ -85,6 +98,31 @@ class DatasetUploadTests(unittest.TestCase):
         self.assertEqual(saved.row_count, 2)
         self.assertEqual(saved.column_count, 2)
         self.assertEqual(user.email, DEMO_USER_EMAIL)
+        self.assertEqual(_dataset_storage_path(result.id).read_bytes(), content)
+
+    def test_upload_rolls_back_metadata_when_persistent_storage_fails(self) -> None:
+        uploaded_file = UploadFile(
+            filename="orders.csv",
+            file=BytesIO(b"order_id,revenue\nA-1,12.5\n"),
+        )
+        try:
+            with patch(
+                "app.datasets._persist_dataset_content",
+                side_effect=HTTPException(
+                    status_code=503,
+                    detail="The uploaded dataset could not be saved to persistent storage.",
+                ),
+            ):
+                with self.assertRaises(HTTPException) as raised:
+                    upload_dataset(uploaded_file, self.session)
+        finally:
+            uploaded_file.file.close()
+
+        self.assertEqual(raised.exception.status_code, 503)
+        self.assertEqual(
+            self.session.scalar(select(func.count()).select_from(UploadedDataset)),
+            0,
+        )
 
     def test_xlsx_upload_returns_dataset_columns(self) -> None:
         workbook = BytesIO()
@@ -402,12 +440,47 @@ class DatasetUploadTests(unittest.TestCase):
         self.assertEqual(saved_dataset.original_filename, "replacement.csv")
         self.assertEqual(saved_dataset.row_count, 2)
         self.assertEqual(
+            _dataset_storage_path(dataset.id).read_bytes(),
+            new_content,
+        )
+        self.assertEqual(
             self.session.scalar(
                 select(func.count()).select_from(ChatHistory).where(
                     ChatHistory.dataset_id == dataset.id
                 )
             ),
             0,
+        )
+
+    def test_failed_reindex_restores_the_previous_persistent_upload(self) -> None:
+        original_content = b"Product,Total_Sales\nLaptop,100\n"
+        dataset = self.upload("original.csv", original_content)
+        replacement_content = b"Product,Total_Sales\nLaptop,200\n"
+        uploaded_file = UploadFile(
+            filename="replacement.csv",
+            file=BytesIO(replacement_content),
+        )
+        try:
+            with (
+                patch(
+                    "app.datasets.replace_dataset_index",
+                    return_value=DatasetIndexResult(indexed_chunks=1, truncated=False),
+                ),
+                patch.object(
+                    self.session,
+                    "commit",
+                    side_effect=SQLAlchemyError("simulated metadata failure"),
+                ),
+            ):
+                with self.assertRaises(HTTPException) as raised:
+                    reindex_dataset(dataset.id, uploaded_file, self.session)
+        finally:
+            uploaded_file.file.close()
+
+        self.assertEqual(raised.exception.status_code, 503)
+        self.assertEqual(
+            _dataset_storage_path(dataset.id).read_bytes(),
+            original_content,
         )
 
     def test_delete_index_does_not_delete_dataset_metadata(self) -> None:

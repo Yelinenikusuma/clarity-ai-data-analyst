@@ -13,7 +13,25 @@ MYSQL_HOST = os.getenv("MYSQL_HOST", "127.0.0.1")
 MYSQL_PORT = int(os.getenv("MYSQL_PORT", "3306"))
 MYSQL_USER = os.getenv("MYSQL_USER", "")
 MYSQL_PASSWORD = os.getenv("MYSQL_PASSWORD", "")
-DATABASE_NAME = "ai_data_analyst"
+DATABASE_NAME = (
+    os.getenv("MYSQL_DATABASE", "ai_data_analyst").strip()
+    or "ai_data_analyst"
+)
+
+
+def _parse_boolean_setting(value: str, setting_name: str) -> bool:
+    normalized = value.strip().lower()
+    if normalized in {"true", "1", "yes", "on"}:
+        return True
+    if normalized in {"false", "0", "no", "off"}:
+        return False
+    raise RuntimeError(f"{setting_name} must be set to true or false.")
+
+
+MYSQL_CREATE_DATABASE = _parse_boolean_setting(
+    os.getenv("MYSQL_CREATE_DATABASE", "true"),
+    "MYSQL_CREATE_DATABASE",
+)
 
 
 def _mysql_url(database: str | None) -> URL:
@@ -40,14 +58,19 @@ def create_database_if_not_exists() -> None:
         raise RuntimeError(
             "Set MYSQL_USER and MYSQL_PASSWORD in backend/.env before starting the API."
         )
+    if not MYSQL_CREATE_DATABASE:
+        return
 
     server_engine = create_engine(_mysql_url(None), pool_pre_ping=True)
     try:
+        quoted_database_name = server_engine.dialect.identifier_preparer.quote(
+            DATABASE_NAME
+        )
         with server_engine.begin() as connection:
             connection.execute(
                 text(
-                    "CREATE DATABASE IF NOT EXISTS "
-                    "`ai_data_analyst` CHARACTER SET utf8mb4 "
+                    f"CREATE DATABASE IF NOT EXISTS {quoted_database_name} "
+                    "CHARACTER SET utf8mb4 "
                     "COLLATE utf8mb4_unicode_ci"
                 )
             )

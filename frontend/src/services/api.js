@@ -1,13 +1,23 @@
-const DEFAULT_API_BASE_URL = "http://127.0.0.1:8001";
+const DEFAULT_API_BASE_URL = import.meta.env.DEV
+  ? "http://127.0.0.1:8001"
+  : "";
 
 export const MAX_UPLOAD_SIZE_BYTES = 10 * 1024 * 1024;
 
+const configuredApiBaseUrl = import.meta.env.VITE_API_BASE_URL?.trim();
 export const API_BASE_URL = (
-  import.meta.env.VITE_API_BASE_URL || DEFAULT_API_BASE_URL
+  configuredApiBaseUrl || DEFAULT_API_BASE_URL
 ).replace(/\/+$/, "");
 
+function apiUrl(path) {
+  if (!API_BASE_URL) {
+    throw new Error("Set VITE_API_BASE_URL to the deployed FastAPI service URL.");
+  }
+  return `${API_BASE_URL}${path}`;
+}
+
 async function get(path, { signal } = {}) {
-  const response = await fetch(`${API_BASE_URL}${path}`, {
+  const response = await fetch(apiUrl(path), {
     headers: { Accept: "application/json" },
     signal,
   });
@@ -38,7 +48,7 @@ export async function uploadDataset(file, { signal } = {}) {
   const formData = new FormData();
   formData.append("file", file);
 
-  const response = await fetch(`${API_BASE_URL}/datasets/upload`, {
+  const response = await fetch(apiUrl("/datasets/upload"), {
     method: "POST",
     headers: { Accept: "application/json" },
     body: formData,
@@ -79,7 +89,7 @@ export async function askDataset(file, datasetId, question, { signal } = {}) {
   formData.append("dataset_id", String(datasetId));
   formData.append("question", question);
 
-  const response = await fetch(`${API_BASE_URL}/datasets/ask`, {
+  const response = await fetch(apiUrl("/datasets/ask"), {
     method: "POST",
     headers: { Accept: "application/json" },
     body: formData,
@@ -108,7 +118,7 @@ export async function reindexDataset(datasetId, file, { signal } = {}) {
   const formData = new FormData();
   formData.append("file", file);
 
-  const response = await fetch(`${API_BASE_URL}/datasets/${datasetId}/index`, {
+  const response = await fetch(apiUrl(`/datasets/${datasetId}/index`), {
     method: "PUT",
     headers: { Accept: "application/json" },
     body: formData,
@@ -128,7 +138,7 @@ export async function reindexDataset(datasetId, file, { signal } = {}) {
 }
 
 export async function deleteDatasetIndex(datasetId, { signal } = {}) {
-  const response = await fetch(`${API_BASE_URL}/datasets/${datasetId}/index`, {
+  const response = await fetch(apiUrl(`/datasets/${datasetId}/index`), {
     method: "DELETE",
     headers: { Accept: "application/json" },
     signal,
