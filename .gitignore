@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.env
+/backend/.env
+/backend/chroma_data/
+.env.*
+!.env.example
+.venv/
+__pycache__/
+*.py[cod]
+/backend/uploads/
