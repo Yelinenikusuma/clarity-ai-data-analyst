@@ -18,6 +18,8 @@ from app.datasets import (
     DEMO_USER_EMAIL,
     MAX_UPLOAD_BYTES,
     _answer_dataset_question,
+    _analyze_dataset,
+    _dataset_context_chunks,
     _dataset_storage_path,
     ask_dataset,
     remove_dataset_index,
@@ -258,6 +260,97 @@ class DatasetUploadTests(unittest.TestCase):
             },
         )
 
+    def test_questions_use_pandas_for_student_employee_and_generic_datasets(self) -> None:
+        student = pd.DataFrame(
+            {
+                "Student_ID": ["S-001", "S-002", "S-002"],
+                "Marks": [80, 95, 65],
+                "Attendance": [90, 80, None],
+            }
+        )
+        self.assertEqual(
+            _answer_dataset_question(student, "How many students are there?"),
+            "Total students: 2.",
+        )
+        self.assertEqual(
+            _answer_dataset_question(student, "What is the average marks?"),
+            "Average marks: 80.",
+        )
+        self.assertEqual(
+            _answer_dataset_question(student, "What are the highest marks?"),
+            "Highest marks: 95.",
+        )
+        self.assertEqual(
+            _answer_dataset_question(student, "What is average attendance?"),
+            "Average attendance: 85.",
+        )
+
+        employee = pd.DataFrame(
+            {
+                "Employee ID": ["E-001", "E-002", "E-003"],
+                "Salary": [70000, 90000, 110000],
+                "Department": ["Engineering", "Engineering", "Sales"],
+            }
+        )
+        self.assertEqual(
+            _answer_dataset_question(employee, "How many employees are there?"),
+            "Total employees: 3.",
+        )
+        self.assertEqual(
+            _answer_dataset_question(employee, "What is the average salary?"),
+            "Average salary: 90,000.",
+        )
+        self.assertEqual(
+            _answer_dataset_question(employee, "What is the highest salary?"),
+            "Highest salary: 110,000.",
+        )
+        self.assertEqual(
+            _answer_dataset_question(employee, "How many employees are in each department?"),
+            "Employees by department: Engineering: 2; Sales: 1.",
+        )
+
+        other = pd.DataFrame({"Age": [20, 30, 40], "Income": [100, 200, 300]})
+        self.assertEqual(
+            _answer_dataset_question(other, "What is the average Age?"),
+            "Average age: 30.",
+        )
+        self.assertEqual(
+            _answer_dataset_question(other, "What is the highest Income?"),
+            "Highest income: 300.",
+        )
+
+    def test_non_sales_metrics_are_added_to_rag_context(self) -> None:
+        student = pd.DataFrame(
+            {
+                "Student_ID": ["S-001", "S-002"],
+                "Marks": [80, 100],
+                "Attendance": [90, 80],
+            }
+        )
+        student_context, _ = _dataset_context_chunks(
+            student,
+            "students.csv",
+            _analyze_dataset(student),
+        )
+        self.assertIn("average marks=90.0", student_context[0])
+        self.assertIn("highest marks=100.0", student_context[0])
+        self.assertIn("average attendance=85.0", student_context[0])
+
+        employee = pd.DataFrame(
+            {
+                "Employee ID": ["E-001", "E-002"],
+                "Salary": [70000, 90000],
+                "Department": ["Engineering", "Sales"],
+            }
+        )
+        employee_context, _ = _dataset_context_chunks(
+            employee,
+            "employees.csv",
+            _analyze_dataset(employee),
+        )
+        self.assertIn("average salary=80000.0", employee_context[0])
+        self.assertIn("employees in Engineering=1", employee_context[0])
+
     def test_dataset_question_answers_use_uploaded_file_values(self) -> None:
         content = (
             "Category,Total_Sales,Units_Sold,Product\n"
@@ -407,6 +500,48 @@ class DatasetUploadTests(unittest.TestCase):
                 ("assistant", "Total revenue: 150."),
             ],
         )
+
+    def test_api_answers_student_employee_and_generic_numeric_questions_with_pandas(self) -> None:
+        cases = (
+            (
+                "students.csv",
+                b"Student_ID,Marks,Attendance\nS-001,80,90\nS-002,100,80\n",
+                "What is the average marks?",
+                "Average marks: 90.",
+            ),
+            (
+                "employees.csv",
+                b"Employee ID,Salary,Department\nE-001,70000,IT\nE-002,90000,HR\n",
+                "What is the highest salary?",
+                "Highest salary: 90,000.",
+            ),
+            (
+                "survey.csv",
+                b"Score,Region\n70,North\n90,South\n",
+                "What is the average Score?",
+                "Average score: 80.",
+            ),
+        )
+        for filename, content, question, expected_answer in cases:
+            with self.subTest(filename=filename):
+                dataset = self.upload(filename, content)
+                uploaded_file = UploadFile(
+                    filename=filename,
+                    file=BytesIO(content),
+                )
+                try:
+                    with patch("app.datasets.answer_with_rag") as answer_with_rag:
+                        result = ask_dataset(
+                            uploaded_file,
+                            dataset.id,
+                            question,
+                            self.session,
+                        )
+                finally:
+                    uploaded_file.file.close()
+
+                self.assertEqual(result.answer, expected_answer)
+                answer_with_rag.assert_not_called()
 
     def test_open_question_rebuilds_an_old_or_missing_vector_index(self) -> None:
         content = b"Product,Total_Sales\nLaptop,100\n"

@@ -309,7 +309,15 @@ def _student_analysis(frame: pd.DataFrame) -> StudentAnalysisResponse | None:
         frame,
         ("attendance", "attendancepercentage", "attendancepercent", "attendancerate"),
     )
-    if student_id is None and marks_column is None and attendance_column is None:
+    has_student_marks_column = _column_by_alias(
+        frame,
+        ("marks", "mark", "examscore", "totalmarks"),
+    )
+    if (
+        student_id is None
+        and has_student_marks_column is None
+        and attendance_column is None
+    ):
         return None
 
     average_marks, highest_marks, _ = _numeric_summary(frame, marks_column)
@@ -665,6 +673,41 @@ def _dataset_context_chunks(
             f"{analysis.highest_revenue_city.name}="
             f"{analysis.highest_revenue_city.revenue}"
         )
+    if analysis.student_metrics is not None:
+        student_metrics = analysis.student_metrics
+        summary_lines.append(
+            "Student dataset metrics: "
+            + "; ".join(
+                f"{label}={value}"
+                for label, value in (
+                    ("total students", student_metrics.total_students),
+                    ("average marks", student_metrics.average_marks),
+                    ("highest marks", student_metrics.highest_marks),
+                    ("average attendance", student_metrics.average_attendance),
+                )
+                if value is not None
+            )
+        )
+    if analysis.employee_metrics is not None:
+        employee_metrics = analysis.employee_metrics
+        employee_summary = [
+            f"{label}={value}"
+            for label, value in (
+                ("total employees", employee_metrics.total_employees),
+                ("average salary", employee_metrics.average_salary),
+                ("highest salary", employee_metrics.highest_salary),
+            )
+            if value is not None
+        ]
+        if employee_metrics.department_employee_counts is not None:
+            employee_summary.extend(
+                f"employees in {item.department}={item.employee_count}"
+                for item in employee_metrics.department_employee_counts[:30]
+            )
+        if employee_summary:
+            summary_lines.append(
+                "Employee dataset metrics: " + "; ".join(employee_summary)
+            )
     for metric, reason in analysis.unavailable_metrics.items():
         summary_lines.append(f"Unavailable metric {metric}: {reason}")
     documents = ["\n".join(summary_lines)[:MAX_RAG_CONTEXT_CHARS]]
@@ -701,6 +744,179 @@ def _dataset_context_chunks(
 
 def _format_number(value: float) -> str:
     return f"{value:,.2f}".rstrip("0").rstrip(".")
+
+
+def _normalized_phrase(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", value.casefold()).strip()
+
+
+def _question_mentions(question: str, phrases: tuple[str, ...]) -> bool:
+    normalized_question = _normalized_phrase(question)
+    return any(
+        re.search(
+            rf"(?<![a-z0-9]){re.escape(_normalized_phrase(phrase))}(?![a-z0-9])",
+            normalized_question,
+        )
+        for phrase in phrases
+    )
+
+
+def _numeric_column_answer(
+    frame: pd.DataFrame,
+    column: str,
+    label: str,
+    question: str,
+) -> str | None:
+    values = _numeric_column(frame, column).dropna()
+    if values.empty:
+        return f"{label} is unavailable; no numeric values were found in '{column}'."
+
+    if _question_mentions(question, ("average", "avg", "mean")):
+        result = float(values.mean())
+        answer_label = f"Average {label.lower()}"
+    elif _question_mentions(question, ("highest", "maximum", "max", "largest", "top")):
+        result = float(values.max())
+        answer_label = f"Highest {label.lower()}"
+    elif _question_mentions(question, ("lowest", "minimum", "min", "smallest")):
+        result = float(values.min())
+        answer_label = f"Lowest {label.lower()}"
+    elif _question_mentions(question, ("total", "sum", "overall")):
+        result = float(values.sum())
+        answer_label = f"Total {label.lower()}"
+    else:
+        return None
+
+    if not math.isfinite(result):
+        return f"{answer_label} is unavailable; the result is not finite."
+    return f"{answer_label}: {_format_number(result)}."
+
+
+def _student_question_answer(frame: pd.DataFrame, question: str) -> str | None:
+    metrics = _student_analysis(frame)
+    if metrics is None:
+        return None
+
+    if (
+        metrics.total_students is not None
+        and _question_mentions(question, ("student", "students", "learner", "learners", "pupil", "pupils"))
+        and _question_mentions(question, ("how many", "count", "number", "total"))
+    ):
+        return f"Total students: {metrics.total_students}."
+
+    marks_column = _column_by_alias(
+        frame,
+        ("marks", "mark", "score", "examscore", "totalmarks", "finalscore"),
+    )
+    if marks_column and _question_mentions(
+        question,
+        ("marks", "mark", "score", "exam score", "total marks", "final score"),
+    ):
+        answer = _numeric_column_answer(frame, marks_column, "marks", question)
+        if answer is not None:
+            return answer
+
+    attendance_column = _column_by_alias(
+        frame,
+        ("attendance", "attendancepercentage", "attendancepercent", "attendancerate"),
+    )
+    if attendance_column and _question_mentions(
+        question,
+        ("attendance", "attendance percentage", "attendance percent", "attendance rate"),
+    ):
+        answer = _numeric_column_answer(
+            frame,
+            attendance_column,
+            "attendance",
+            question,
+        )
+        if answer is not None:
+            return answer
+
+    return None
+
+
+def _employee_question_answer(frame: pd.DataFrame, question: str) -> str | None:
+    metrics = _employee_analysis(frame)
+    if metrics is None:
+        return None
+
+    department_column = _column_by_alias(
+        frame,
+        ("department", "dept", "departmentname"),
+    )
+    if (
+        department_column
+        and metrics.department_employee_counts is not None
+        and _question_mentions(question, ("department", "departments", "dept"))
+        and _question_mentions(
+            question,
+            ("count", "how many", "breakdown", "by", "each", "per"),
+        )
+    ):
+        breakdown = "; ".join(
+            f"{item.department}: {item.employee_count}"
+            for item in metrics.department_employee_counts
+        )
+        return f"Employees by department: {breakdown}."
+
+    if (
+        metrics.total_employees is not None
+        and _question_mentions(
+            question,
+            ("employee", "employees", "staff member", "staff members"),
+        )
+        and _question_mentions(question, ("how many", "count", "number", "total"))
+    ):
+        return f"Total employees: {metrics.total_employees}."
+
+    salary_column = _column_by_alias(
+        frame,
+        ("salary", "annualsalary", "monthlysalary", "basesalary", "compensation"),
+    )
+    if salary_column and _question_mentions(
+        question,
+        ("salary", "salaries", "annual salary", "monthly salary", "compensation"),
+    ):
+        return _numeric_column_answer(frame, salary_column, "salary", question)
+
+    return None
+
+
+def _generic_numeric_question_answer(
+    frame: pd.DataFrame,
+    question: str,
+) -> str | None:
+    operation_requested = _question_mentions(
+        question,
+        (
+            "average", "avg", "mean", "highest", "maximum", "max", "largest",
+            "top", "lowest", "minimum", "min", "smallest", "total", "sum",
+            "overall",
+        ),
+    )
+    if not operation_requested:
+        return None
+
+    normalized_question = _normalized_phrase(question)
+    matching_columns = [
+        str(column)
+        for column in frame.columns
+        if _normalized_phrase(str(column))
+        and re.search(
+            rf"(?<![a-z0-9]){re.escape(_normalized_phrase(str(column)))}(?![a-z0-9])",
+            normalized_question,
+        )
+    ]
+    if len(matching_columns) != 1:
+        return None
+
+    column = matching_columns[0]
+    return _numeric_column_answer(
+        frame,
+        column,
+        column.replace("_", " "),
+        question,
+    )
 
 
 _PRODUCT_QUERY_STOP_WORDS = {
@@ -924,11 +1140,18 @@ def _product_question_answer(
 
 def _answer_dataset_question(frame: pd.DataFrame, question: str) -> str | None:
     normalized = " ".join(question.lower().split())
+    student_answer = _student_question_answer(frame, question)
+    if student_answer is not None:
+        return student_answer
+    employee_answer = _employee_question_answer(frame, question)
+    if employee_answer is not None:
+        return employee_answer
+
     date_was_requested, requested_date, date_text = _requested_date(question)
     query_words = _product_query_words(question)
     has_product_question_intent = bool(
         re.search(
-            r"\b(?:sales?|revenue|amount|units?|sold|city|cities|date|today|how\s+many)\b",
+            r"\b(?:sales?|revenue|amount|units?|sold|city|cities|date|today)\b",
             normalized,
         )
     )
@@ -1074,6 +1297,39 @@ def _answer_dataset_question(frame: pd.DataFrame, question: str) -> str | None:
             summary_parts.append(
                 f"{len(analysis.category_revenue)} categories with sales"
             )
+        if analysis.student_metrics is not None:
+            student_metrics = analysis.student_metrics
+            if student_metrics.total_students is not None:
+                summary_parts.append(
+                    f"total students {student_metrics.total_students}"
+                )
+            if student_metrics.average_marks is not None:
+                summary_parts.append(
+                    f"average marks {_format_number(student_metrics.average_marks)}"
+                )
+            if student_metrics.highest_marks is not None:
+                summary_parts.append(
+                    f"highest marks {_format_number(student_metrics.highest_marks)}"
+                )
+            if student_metrics.average_attendance is not None:
+                summary_parts.append(
+                    "average attendance "
+                    f"{_format_number(student_metrics.average_attendance)}"
+                )
+        if analysis.employee_metrics is not None:
+            employee_metrics = analysis.employee_metrics
+            if employee_metrics.total_employees is not None:
+                summary_parts.append(
+                    f"total employees {employee_metrics.total_employees}"
+                )
+            if employee_metrics.average_salary is not None:
+                summary_parts.append(
+                    f"average salary {_format_number(employee_metrics.average_salary)}"
+                )
+            if employee_metrics.highest_salary is not None:
+                summary_parts.append(
+                    f"highest salary {_format_number(employee_metrics.highest_salary)}"
+                )
         return "Dataset summary: " + "; ".join(summary_parts) + "."
 
     if "product" in normalized and re.search(
@@ -1171,7 +1427,7 @@ def _answer_dataset_question(frame: pd.DataFrame, question: str) -> str | None:
             )
         return f"Total revenue: {_format_number(analysis.total_revenue)}."
 
-    return None
+    return _generic_numeric_question_answer(frame, question)
 
 
 def _pandas_facts_for_question(
@@ -1183,7 +1439,7 @@ def _pandas_facts_for_question(
     query_words = _product_query_words(question)
     has_product_intent = bool(
         re.search(
-            r"\b(?:sales?|revenue|amount|units?|sold|city|cities|date|today|how\s+many)\b",
+            r"\b(?:sales?|revenue|amount|units?|sold|city|cities|date|today)\b",
             normalized,
         )
     )
@@ -1212,7 +1468,7 @@ def _pandas_facts_for_question(
         previous_normalized = previous_user_question.casefold()
         previous_has_product_intent = bool(
             re.search(
-                r"\b(?:sales?|revenue|amount|units?|sold|city|cities|date|today|how\s+many)\b",
+                r"\b(?:sales?|revenue|amount|units?|sold|city|cities|date|today)\b",
                 previous_normalized,
             )
         )
