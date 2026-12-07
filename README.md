@@ -1,6 +1,6 @@
 # AI Data Analyst Using Natural Language
 
-The project contains a React/Vite dashboard in `frontend/` and a FastAPI API in `backend/`. Dataset uploads are analyzed with Pandas, metadata and conversation turns are stored in MySQL, and open-ended dataset questions use Groq + Chroma retrieval-augmented generation (RAG). Exact numerical calculations remain Pandas results; the LLM does not execute Python or SQL.
+The project contains a React/Vite dashboard in `frontend/` and a FastAPI API in `backend/`. Dataset uploads are profiled with Pandas, metadata and conversation turns are stored in MySQL, and dataset questions use Groq to interpret a constrained query plan or explain retrieved Chroma context. Exact calculations are executed by Pandas against the selected upload; the LLM does not execute Python or SQL.
 
 ## Project structure
 
@@ -13,12 +13,14 @@ The project contains a React/Vite dashboard in `frontend/` and a FastAPI API in 
 │   ├── app/
 │   │   ├── __init__.py
 │   │   ├── database.py
+│   │   ├── dataset_query.py
 │   │   ├── datasets.py
 │   │   ├── main.py
 │   │   ├── models.py
 │   │   └── rag.py
 │   └── tests/
 │       ├── test_database.py
+│       ├── test_dataset_query.py
 │       ├── test_datasets.py
 │       ├── test_main.py
 │       └── test_rag.py
@@ -131,11 +133,13 @@ Uploads are stored as files under `UPLOAD_STORAGE_DIRECTORY` and their metadata 
 - The chat request also has a 120-second browser deadline, after which the pending UI state is cleared and the user sees a timeout message.
 - Embeddings use ChromaDB's local `all-MiniLM-L6-v2` ONNX embedding function; Groq chat models are not used to create embeddings. The first upload may download this model into Chroma's local cache.
 - The Groq-backed index uses a versioned collection so legacy Gemini vectors with a different dimension remain isolated. Existing datasets are lazily reindexed from the file supplied to `/datasets/ask`.
-- Context is built from a dataset summary and bounded row chunks. ChromaDB stores vectors locally under `backend/chroma_data/` by default, with both dataset ID and file fingerprint filters applied at retrieval.
+- Upload responses include a dynamic profile of each uploaded column, its inferred data type, missing and unique counts, examples, and numeric summaries.
+- For generic calculations, Groq maps a question to a validated allowlisted plan (aggregation, filtering, sorting, grouping, or category counts). The backend verifies every referenced column and performs the operation with Pandas; model output is never executed as code.
+- Context is built from the dynamic profile and bounded row chunks. Explanatory answers use Chroma retrieval; dataset ID and file fingerprint filters are applied at retrieval.
 - Upload creates or replaces the dataset's index. `PUT /datasets/{dataset_id}/index` safely reindexes a replacement file for that dataset and clears its old chat turns after the new index succeeds. `DELETE /datasets/{dataset_id}/index` removes only that dataset's vectors; it does not delete MySQL metadata.
-- If Groq is not configured or unavailable, uploads and exact Pandas answers still work. Open-ended chat returns a clear API error.
+- If Groq is not configured or unavailable, uploads and supported exact Pandas answers still work. Questions that require Groq interpretation or explanation return a clear API error.
 - Chat history is loaded per dataset from the existing MySQL `ChatHistory` model and successful user/assistant turns are saved there.
-- The backend sends the current question, retrieved dataset context, and recent conversation turns to Groq for generation. Do not submit data you are not authorized to send to that provider.
+- The backend sends the current question, a bounded dataset profile, and recent conversation turns to Groq for query interpretation. Explanatory answers also send retrieved dataset context and exact Pandas results. Do not submit data you are not authorized to send to that provider.
 - Dataset context is capped at 512 chunks and 4,000 characters per chunk. If indexing reaches that limit, the upload response identifies the index as partial; Pandas calculations continue to use the full uploaded file.
 - The current project has a shared demo workspace identity, not user authentication. Dataset checks isolate datasets under that existing demo user; do not treat it as production authentication.
 

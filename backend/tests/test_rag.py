@@ -1,3 +1,4 @@
+import json
 import os
 import unittest
 from types import SimpleNamespace
@@ -17,6 +18,7 @@ from app.rag import (
     _get_groq_client,
     delete_dataset_index,
     generate_grounded_answer,
+    plan_dataset_question,
     replace_dataset_index,
     retrieve_dataset_context,
 )
@@ -139,6 +141,94 @@ class RagServiceTests(unittest.TestCase):
         self.assertIn("Total revenue: 100.", call["messages"][1]["content"])
         self.assertIn("Which column is revenue?", call["messages"][1]["content"])
         self.assertEqual(GROQ_CHAT_MODEL, "llama-3.3-70b-versatile")
+
+    def test_question_planner_returns_a_validated_dataset_operation(self) -> None:
+        self.groq.chat.completions.create.return_value = SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content=json.dumps(
+                            {
+                                "action": "aggregate",
+                                "column": "Output kWh",
+                                "aggregation": "sum",
+                                "filters": [
+                                    {
+                                        "column": "Region",
+                                        "operator": "eq",
+                                        "value": "North",
+                                    }
+                                ],
+                            }
+                        )
+                    )
+                )
+            ]
+        )
+        profile = {
+            "row_count": 2,
+            "column_count": 2,
+            "columns": [
+                {"name": "Region", "data_type": "object"},
+                {"name": "Output kWh", "data_type": "int64"},
+            ],
+        }
+
+        with patch("app.rag._get_groq_client", return_value=self.groq):
+            plan = plan_dataset_question(
+                "What is the total output for North?",
+                profile,
+                [{"role": "user", "message": "Use the uploaded data."}],
+            )
+
+        self.assertEqual(plan.action, "aggregate")
+        self.assertEqual(plan.column, "Output kWh")
+        self.assertEqual(plan.aggregation, "sum")
+        self.assertEqual(plan.filters[0].column, "Region")
+        call = self.groq.chat.completions.create.call_args.kwargs
+        self.assertEqual(call["model"], GROQ_CHAT_MODEL)
+        self.assertEqual(
+            call["timeout"],
+            GROQ_REQUEST_TIMEOUT_SECONDS,
+        )
+        self.assertEqual(call["response_format"], {"type": "json_object"})
+        self.assertIn("Output kWh", call["messages"][1]["content"])
+        self.groq.close.assert_called_once()
+
+    def test_question_planner_rejects_non_plan_output(self) -> None:
+        self.groq.chat.completions.create.return_value = SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content='{"action":"aggregate","python_code":"print(1)"}'
+                    )
+                )
+            ]
+        )
+
+        with (
+            patch("app.rag._get_groq_client", return_value=self.groq),
+            self.assertRaises(RAGServiceError) as raised,
+        ):
+            plan_dataset_question("sum output", {}, [])
+
+        self.assertIn("invalid query plan", str(raised.exception))
+        self.groq.close.assert_called_once()
+
+    def test_question_planner_timeout_returns_a_clear_error(self) -> None:
+        self.groq.chat.completions.create.side_effect = httpx.ReadTimeout(
+            "provider read stalled"
+        )
+
+        with (
+            patch("app.rag._get_groq_client", return_value=self.groq),
+            self.assertRaises(RAGServiceError) as raised,
+        ):
+            plan_dataset_question("sum output", {}, [])
+
+        self.assertIn("question interpretation timed out", str(raised.exception))
+        self.assertNotIn("provider read stalled", str(raised.exception))
+        self.groq.close.assert_called_once()
 
     def test_missing_groq_key_is_reported_without_creating_a_client(self) -> None:
         with patch.dict(os.environ, {"GROQ_API_KEY": ""}):

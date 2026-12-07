@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.database import Base
+from app.dataset_query import DatasetQueryPlan
 from app.datasets import (
     DEMO_USER_EMAIL,
     MAX_UPLOAD_BYTES,
@@ -91,6 +92,12 @@ class DatasetUploadTests(unittest.TestCase):
         self.assertEqual(result.column_count, 2)
         self.assertEqual(result.column_names, ["order_id", "revenue"])
         self.assertEqual(result.preview_rows, [["A-1", "12.5"], ["B-2", "20.0"]])
+        self.assertEqual(result.analysis.profile.row_count, 2)
+        self.assertEqual(result.analysis.profile.column_count, 2)
+        self.assertEqual(
+            [column.name for column in result.analysis.profile.columns],
+            ["order_id", "revenue"],
+        )
 
         saved = self.session.scalar(select(UploadedDataset))
         user = self.session.scalar(select(User))
@@ -335,6 +342,8 @@ class DatasetUploadTests(unittest.TestCase):
         self.assertIn("average marks=90.0", student_context[0])
         self.assertIn("highest marks=100.0", student_context[0])
         self.assertIn("average attendance=85.0", student_context[0])
+        self.assertIn("Detected columns: Student_ID (object", student_context[0])
+        self.assertNotIn("Unavailable metric total_revenue", student_context[0])
 
         employee = pd.DataFrame(
             {
@@ -350,6 +359,36 @@ class DatasetUploadTests(unittest.TestCase):
         )
         self.assertIn("average salary=80000.0", employee_context[0])
         self.assertIn("employees in Engineering=1", employee_context[0])
+
+    def test_generic_questions_do_not_use_unrelated_sales_handlers(self) -> None:
+        service_metrics = pd.DataFrame(
+            {
+                "Service Zone": ["North", "South"],
+                "Quality Index": [80, 100],
+                "Review Count": [4, 6],
+            }
+        )
+        inventory = pd.DataFrame(
+            {
+                "Product": ["Chair", "Table"],
+                "Weight": [10, 30],
+                "Total_Sales": [100, 200],
+            }
+        )
+
+        self.assertEqual(
+            _answer_dataset_question(
+                service_metrics,
+                "What is the average Quality Index?",
+            ),
+            "Average quality index: 90.",
+        )
+        self.assertIsNone(
+            _answer_dataset_question(
+                inventory,
+                "What is the average product weight?",
+            )
+        )
 
     def test_dataset_question_answers_use_uploaded_file_values(self) -> None:
         content = (
@@ -398,10 +437,16 @@ class DatasetUploadTests(unittest.TestCase):
         dataset = self.upload("question-data.csv", content)
         uploaded_file = UploadFile(filename="question-data.csv", file=BytesIO(content))
         try:
-            with patch(
-                "app.datasets.answer_with_rag",
-                return_value="Laptop revenue is 100.",
-            ) as answer_with_rag:
+            with (
+                patch(
+                    "app.datasets.plan_dataset_question",
+                    return_value=DatasetQueryPlan(action="explain"),
+                ),
+                patch(
+                    "app.datasets.answer_with_rag",
+                    return_value="Laptop revenue is 100.",
+                ) as answer_with_rag,
+            ):
                 result = ask_dataset(
                     uploaded_file,
                     dataset.id,
@@ -413,16 +458,22 @@ class DatasetUploadTests(unittest.TestCase):
 
         self.assertEqual(result.answer, "Laptop revenue is 100.")
         self.assertEqual(answer_with_rag.call_args.args[0], dataset.id)
-        self.assertIsNone(answer_with_rag.call_args.args[3])
+        self.assertIn("Dataset profile: 2 records", answer_with_rag.call_args.args[3])
         follow_up_file = UploadFile(
             filename="question-data.csv",
             file=BytesIO(content),
         )
         try:
-            with patch(
-                "app.datasets.answer_with_rag",
-                return_value="The same laptop data has two units sold.",
-            ) as answer_follow_up:
+            with (
+                patch(
+                    "app.datasets.plan_dataset_question",
+                    return_value=DatasetQueryPlan(action="explain"),
+                ),
+                patch(
+                    "app.datasets.answer_with_rag",
+                    return_value="The same laptop data has two units sold.",
+                ) as answer_follow_up,
+            ):
                 follow_up = ask_dataset(
                     follow_up_file,
                     dataset.id,
@@ -440,7 +491,10 @@ class DatasetUploadTests(unittest.TestCase):
             {"role": "assistant", "message": "Laptop revenue is 100."},
             answer_follow_up.call_args.args[4],
         )
-        self.assertIsNone(answer_follow_up.call_args.args[3])
+        self.assertIn(
+            "Dataset profile: 2 records",
+            answer_follow_up.call_args.args[3],
+        )
         self.assertEqual(follow_up.answer, "The same laptop data has two units sold.")
         saved = self.session.scalars(
             select(ChatHistory)
@@ -543,12 +597,121 @@ class DatasetUploadTests(unittest.TestCase):
                 self.assertEqual(result.answer, expected_answer)
                 answer_with_rag.assert_not_called()
 
+    def test_api_uses_groq_plan_and_pandas_for_generic_filtered_aggregation(self) -> None:
+        content = (
+            b"Region,Output kWh,Machine Code\n"
+            b"North,10,M-1\n"
+            b"North,8,M-2\n"
+            b"South,4,M-3\n"
+        )
+        dataset = self.upload("energy.csv", content)
+        uploaded_file = UploadFile(filename="energy.csv", file=BytesIO(content))
+        plan = DatasetQueryPlan(
+            action="aggregate",
+            column="Output kWh",
+            aggregation="sum",
+            filters=[
+                {"column": "Region", "operator": "eq", "value": "North"}
+            ],
+        )
+        try:
+            with (
+                patch(
+                    "app.datasets.plan_dataset_question",
+                    return_value=plan,
+                ) as plan_question,
+                patch("app.datasets.answer_with_rag") as answer_with_rag,
+            ):
+                result = ask_dataset(
+                    uploaded_file,
+                    dataset.id,
+                    "What is the total output for North?",
+                    self.session,
+                )
+        finally:
+            uploaded_file.file.close()
+
+        self.assertEqual(result.answer, "Sum of Output kWh: 18.")
+        plan_question.assert_called_once()
+        answer_with_rag.assert_not_called()
+        saved = self.session.scalars(
+            select(ChatHistory)
+            .where(ChatHistory.dataset_id == dataset.id)
+            .order_by(ChatHistory.id)
+        ).all()
+        self.assertEqual(saved[-1].message, "Sum of Output kWh: 18.")
+
+    def test_api_maps_product_word_to_a_non_sales_measure(self) -> None:
+        content = b"Product,Weight,Total_Sales\nChair,10,100\nTable,30,200\n"
+        dataset = self.upload("inventory.csv", content)
+        uploaded_file = UploadFile(filename="inventory.csv", file=BytesIO(content))
+        plan = DatasetQueryPlan(
+            action="aggregate",
+            column="Weight",
+            aggregation="mean",
+        )
+        try:
+            with (
+                patch(
+                    "app.datasets.plan_dataset_question",
+                    return_value=plan,
+                ),
+                patch("app.datasets.answer_with_rag") as answer_with_rag,
+            ):
+                result = ask_dataset(
+                    uploaded_file,
+                    dataset.id,
+                    "What is the average product weight?",
+                    self.session,
+                )
+        finally:
+            uploaded_file.file.close()
+
+        self.assertEqual(result.answer, "Mean of Weight: 20.")
+        answer_with_rag.assert_not_called()
+
+    def test_generic_question_planner_failure_returns_service_unavailable(self) -> None:
+        content = b"Region,Output\nNorth,10\nSouth,4\n"
+        dataset = self.upload("output.csv", content)
+        uploaded_file = UploadFile(filename="output.csv", file=BytesIO(content))
+        try:
+            with (
+                patch(
+                    "app.datasets.plan_dataset_question",
+                    side_effect=RAGServiceError(
+                        "Groq question interpretation timed out after 30 seconds."
+                    ),
+                ),
+                self.assertRaises(HTTPException) as raised,
+            ):
+                ask_dataset(
+                    uploaded_file,
+                    dataset.id,
+                    "What is the total output for North?",
+                    self.session,
+                )
+        finally:
+            uploaded_file.file.close()
+
+        self.assertEqual(raised.exception.status_code, 503)
+        self.assertIn("interpretation timed out", raised.exception.detail)
+        self.assertEqual(
+            self.session.scalar(
+                select(func.count()).select_from(ChatHistory)
+            ),
+            0,
+        )
+
     def test_open_question_rebuilds_an_old_or_missing_vector_index(self) -> None:
         content = b"Product,Total_Sales\nLaptop,100\n"
         dataset = self.upload("question-data.csv", content)
         uploaded_file = UploadFile(filename="question-data.csv", file=BytesIO(content))
         try:
             with (
+                patch(
+                    "app.datasets.plan_dataset_question",
+                    return_value=DatasetQueryPlan(action="explain"),
+                ),
                 patch(
                     "app.datasets.answer_with_rag",
                     side_effect=[RAGIndexNotFoundError(), "Grounded response."],
@@ -576,10 +739,16 @@ class DatasetUploadTests(unittest.TestCase):
         dataset = self.upload("question-data.csv", content)
         uploaded_file = UploadFile(filename="question-data.csv", file=BytesIO(content))
         try:
-            with patch(
-                "app.datasets.answer_with_rag",
-                side_effect=RAGServiceError(
-                    "Groq answer generation timed out after 30 seconds. Please try again."
+            with (
+                patch(
+                    "app.datasets.plan_dataset_question",
+                    return_value=DatasetQueryPlan(action="explain"),
+                ),
+                patch(
+                    "app.datasets.answer_with_rag",
+                    side_effect=RAGServiceError(
+                        "Groq answer generation timed out after 30 seconds. Please try again."
+                    ),
                 ),
             ):
                 with self.assertRaises(HTTPException) as raised:

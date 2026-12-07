@@ -19,12 +19,19 @@ from sqlalchemy.orm import Session
 from xlrd.biffh import XLRDError
 
 from .database import get_db
+from .dataset_query import (
+    DatasetProfile,
+    DatasetQueryError,
+    build_dataset_profile,
+    execute_dataset_query,
+)
 from .models import ChatHistory, UploadedDataset, User
 from .rag import (
     RAGIndexNotFoundError,
     RAGServiceError,
     answer_with_rag,
     delete_dataset_index,
+    plan_dataset_question,
     replace_dataset_index,
 )
 
@@ -103,6 +110,7 @@ class DatasetAnalysisResponse(BaseModel):
     student_metrics: StudentAnalysisResponse | None
     employee_metrics: EmployeeAnalysisResponse | None
     unavailable_metrics: dict[str, str]
+    profile: DatasetProfile
 
 
 class DatasetUploadResponse(BaseModel):
@@ -457,6 +465,7 @@ def _analyze_dataset(frame: pd.DataFrame) -> DatasetAnalysisResponse:
         student_metrics=_student_analysis(frame),
         employee_metrics=_employee_analysis(frame),
         unavailable_metrics=unavailable_metrics,
+        profile=build_dataset_profile(frame),
     )
 
 
@@ -644,6 +653,19 @@ def _dataset_context_chunks(
         f"Dataset: {filename}",
         f"Rows: {len(frame.index)}; columns: {len(frame.columns)}",
         f"Column names: {columns}",
+        "Detected columns: "
+        + "; ".join(
+            f"{column.name} ({column.data_type}, {column.unique_count} unique, "
+            f"{column.missing_count} missing"
+            + (
+                f", min={column.minimum}, max={column.maximum}, "
+                f"average={column.average}"
+                if column.average is not None
+                else ""
+            )
+            + ")"
+            for column in analysis.profile.columns[:100]
+        ),
     ]
     if analysis.total_revenue is not None:
         summary_lines.append(f"Exact Pandas total Total_Sales: {analysis.total_revenue}")
@@ -708,8 +730,6 @@ def _dataset_context_chunks(
             summary_lines.append(
                 "Employee dataset metrics: " + "; ".join(employee_summary)
             )
-    for metric, reason in analysis.unavailable_metrics.items():
-        summary_lines.append(f"Unavailable metric {metric}: {reason}")
     documents = ["\n".join(summary_lines)[:MAX_RAG_CONTEXT_CHARS]]
 
     current_chunk = ""
@@ -886,6 +906,9 @@ def _generic_numeric_question_answer(
     frame: pd.DataFrame,
     question: str,
 ) -> str | None:
+    if _question_requires_query_plan(question):
+        return None
+
     operation_requested = _question_mentions(
         question,
         (
@@ -916,6 +939,22 @@ def _generic_numeric_question_answer(
         column,
         column.replace("_", " "),
         question,
+    )
+
+
+def _question_requires_query_plan(question: str) -> bool:
+    return bool(
+        re.search(
+            r"\b(?:where|filter|filtered|sort|sorted|group|grouped|by|unique|"
+            r"distinct|above|below|over|under|greater|less|between|compare|with|"
+            r"in|only|have|has|that|whose)\b|"
+            r"\bper\b(?!\s+(?:record|row)\b)|"
+            r"\bfor\s+(?!record\b|row\b)|"
+            r"\b(?:which|find|show)\s+(?:me\s+)?(?:all\s+)?rows?\b|"
+            r"\btop\s+\d+\b|\bbottom\s+\d+\b",
+            question,
+            flags=re.IGNORECASE,
+        )
     )
 
 
@@ -1155,7 +1194,22 @@ def _answer_dataset_question(frame: pd.DataFrame, question: str) -> str | None:
             normalized,
         )
     )
-    if query_words and has_product_question_intent:
+    product_metric_column = (
+        "Units_Sold"
+        if re.search(r"\b(?:how many|units?|quantity|quantities)\b", normalized)
+        else "Total_Sales"
+    )
+    asks_product_city = bool(re.search(r"\bcit(?:y|ies)\b", normalized))
+    can_answer_product_question = (
+        "Product" in frame.columns
+        and has_product_question_intent
+        and (
+            (asks_product_city and "City" in frame.columns)
+            or product_metric_column in frame.columns
+        )
+        and (not date_was_requested or "Date" in frame.columns)
+    )
+    if query_words and can_answer_product_question:
         return _product_question_answer(
             frame,
             question,
@@ -1175,7 +1229,7 @@ def _answer_dataset_question(frame: pd.DataFrame, question: str) -> str | None:
         requested_date is not None
         or date_text is not None
         or asks_for_a_specific_date
-    ):
+    ) and "Total_Sales" in frame.columns and "Date" in frame.columns:
         if requested_date is None:
             if date_text:
                 return (
@@ -1183,11 +1237,6 @@ def _answer_dataset_question(frame: pd.DataFrame, question: str) -> str | None:
                     "Use a valid date such as YYYY-MM-DD."
                 )
             return "Please provide a specific date or ask for today."
-        if "Date" not in frame.columns:
-            return (
-                "Date-specific analysis is unavailable because the required "
-                "'Date' column is missing."
-            )
         parsed_dates = pd.to_datetime(frame["Date"], errors="coerce")
         dated_frame = frame.loc[
             parsed_dates.dt.strftime("%Y-%m-%d") == requested_date.isoformat()
@@ -1202,80 +1251,113 @@ def _answer_dataset_question(frame: pd.DataFrame, question: str) -> str | None:
         frame = dated_frame
 
     analysis = _analyze_dataset(frame)
-    unavailable = analysis.unavailable_metrics
-
+    asks_about_sales = bool(
+        re.search(r"\b(?:revenue|sales|amount|order value)\b", normalized)
+    )
     if re.search(r"\bcategor(?:y|ies)\b", normalized) and re.search(
         r"\b(?:average|avg)\b", normalized
-    ):
-        if "Category" not in frame.columns or "Total_Sales" not in frame.columns:
-            return "Average category revenue is unavailable because required columns are missing."
-        category_labels = (
-            frame["Category"]
-            .astype("string")
-            .fillna("Unspecified")
-            .str.strip()
-            .replace("", "Unspecified")
-        )
-        grouped = pd.DataFrame(
-            {
-                "category": category_labels,
-                "revenue": _numeric_column(frame, "Total_Sales"),
-            }
-        ).dropna(subset=["revenue"])
-        averages = grouped.groupby("category", sort=False)["revenue"].mean()
-        if averages.empty:
-            return "Average category revenue is unavailable; no numeric sales were found."
-        values = "; ".join(
-            f"{name}: {_format_number(float(value))}"
-            for name, value in averages.items()
-        )
-        return f"Average revenue per record by category: {values}."
+    ) and asks_about_sales:
+        if "Category" in frame.columns and "Total_Sales" in frame.columns:
+            category_labels = (
+                frame["Category"]
+                .astype("string")
+                .fillna("Unspecified")
+                .str.strip()
+                .replace("", "Unspecified")
+            )
+            grouped = pd.DataFrame(
+                {
+                    "category": category_labels,
+                    "revenue": _numeric_column(frame, "Total_Sales"),
+                }
+            ).dropna(subset=["revenue"])
+            averages = grouped.groupby("category", sort=False)["revenue"].mean()
+            if averages.empty:
+                return "Average category revenue is unavailable; no numeric sales were found."
+            values = "; ".join(
+                f"{name}: {_format_number(float(value))}"
+                for name, value in averages.items()
+            )
+            return f"Average revenue per record by category: {values}."
 
     if re.search(r"\bcategor(?:y|ies)\b", normalized) and any(
         word in normalized
         for word in ("revenue", "sales", "highest", "most", "total", "breakdown")
     ):
-        if analysis.category_revenue is None:
-            return f"Category revenue is unavailable: {unavailable['category_revenue']}"
-        values = "; ".join(
-            f"{item.category}: {_format_number(item.revenue)}"
-            for item in analysis.category_revenue
-        )
-        return f"Revenue by category: {values}."
+        if analysis.category_revenue is not None:
+            values = "; ".join(
+                f"{item.category}: {_format_number(item.revenue)}"
+                for item in analysis.category_revenue
+            )
+            return f"Revenue by category: {values}."
 
-    if re.search(r"\bcategor(?:y|ies)\b", normalized):
-        if "Category" not in frame.columns:
-            return "Category details are unavailable because the required 'Category' column is missing."
-        values = sorted(
-            {
-                str(value).strip()
-                for value in frame["Category"]
-                if pd.notna(value) and str(value).strip()
-            },
-            key=str.casefold,
+    category_aggregate_words = bool(
+        re.search(
+            r"\b(?:count|how many|unique|distinct|total|sum|average|avg|mean|"
+            r"highest|maximum|max|lowest|minimum|min|sort|top|bottom|group|by)\b",
+            normalized,
         )
-        return (
-            "Categories in this dataset: " + ", ".join(values) + "."
-            if values
-            else "No category values were found in this dataset."
-        )
+    )
+    if re.search(r"\bcategor(?:y|ies)\b", normalized) and not category_aggregate_words:
+        if "Category" in frame.columns:
+            values = sorted(
+                {
+                    str(value).strip()
+                    for value in frame["Category"]
+                    if pd.notna(value) and str(value).strip()
+                },
+                key=str.casefold,
+            )
+            return (
+                "Categories in this dataset: " + ", ".join(values) + "."
+                if values
+                else "No category values were found in this dataset."
+            )
 
     if (
         re.search(r"\b(?:average|avg)\b", normalized)
         and re.search(r"\b(?:order\s+value|revenue|sales)\b", normalized)
         and not re.search(r"\bproducts?\b", normalized)
     ):
-        if "Total_Sales" not in frame.columns:
-            return "Average revenue is unavailable because the required 'Total_Sales' column is missing."
-        values = _numeric_column(frame, "Total_Sales").dropna()
-        if values.empty:
-            return "Average revenue is unavailable; no numeric sales values were found."
-        return f"Average revenue per record: {_format_number(float(values.mean()))}."
+        if "Total_Sales" in frame.columns:
+            values = _numeric_column(frame, "Total_Sales").dropna()
+            if values.empty:
+                return "Average revenue is unavailable; no numeric sales values were found."
+            return f"Average revenue per record: {_format_number(float(values.mean()))}."
+
+    if (
+        re.search(r"\b(?:how many|count|number of)\b", normalized)
+        and re.search(r"\b(?:records?|rows?|entries|observations)\b", normalized)
+        and not _question_requires_query_plan(normalized)
+    ):
+        return f"Records: {len(frame.index)}."
 
     if re.search(r"\b(?:summary|summarize|summarise|overview)\b", normalized) or re.search(
         r"\b(?:describe|summarize|summarise)\s+(?:the|this)\s+dataset\b",
         normalized,
     ):
+        if (
+            analysis.total_revenue is None
+            and analysis.total_units_sold is None
+            and analysis.student_metrics is None
+            and analysis.employee_metrics is None
+        ):
+            profile_summary = "; ".join(
+                f"{column.name} ({column.data_type}, {column.unique_count} unique, "
+                f"{column.missing_count} missing"
+                + (
+                    f", min={column.minimum}, max={column.maximum}, "
+                    f"average={column.average}"
+                    if column.average is not None
+                    else ""
+                )
+                + ")"
+                for column in analysis.profile.columns[:30]
+            )
+            return (
+                f"Dataset summary: {analysis.profile.row_count} rows; "
+                f"{analysis.profile.column_count} columns; {profile_summary}."
+            )
         summary_parts = [
             f"{len(frame.index)} rows",
             f"{len(frame.columns)} columns",
@@ -1332,79 +1414,86 @@ def _answer_dataset_question(frame: pd.DataFrame, question: str) -> str | None:
                 )
         return "Dataset summary: " + "; ".join(summary_parts) + "."
 
-    if "product" in normalized and re.search(
+    if "product" in normalized and asks_about_sales and re.search(
         r"\b(?:average|avg)\b",
         normalized,
     ):
-        if "Product" not in frame.columns or "Total_Sales" not in frame.columns:
-            return "Average product revenue is unavailable because required columns are missing."
-        grouped = pd.DataFrame(
-            {
-                "product": frame["Product"].astype("string").fillna("Unspecified").str.strip(),
-                "revenue": _numeric_column(frame, "Total_Sales"),
-            }
-        ).dropna(subset=["revenue"])
-        averages = grouped.groupby("product", sort=False)["revenue"].mean()
-        if averages.empty:
-            return "Average product revenue is unavailable; no numeric sales values were found."
-        values = "; ".join(
-            f"{name}: {_format_number(float(value))}"
-            for name, value in averages.items()
-        )
-        return f"Average revenue per record by product: {values}."
+        if "Product" in frame.columns and "Total_Sales" in frame.columns:
+            grouped = pd.DataFrame(
+                {
+                    "product": frame["Product"].astype("string").fillna("Unspecified").str.strip(),
+                    "revenue": _numeric_column(frame, "Total_Sales"),
+                }
+            ).dropna(subset=["revenue"])
+            averages = grouped.groupby("product", sort=False)["revenue"].mean()
+            if averages.empty:
+                return "Average product revenue is unavailable; no numeric sales values were found."
+            values = "; ".join(
+                f"{name}: {_format_number(float(value))}"
+                for name, value in averages.items()
+            )
+            return f"Average revenue per record by product: {values}."
 
-    if "product" in normalized and any(
-        word in normalized for word in ("revenue", "sales", "top", "highest", "best")
+    if (
+        "product" in normalized
+        and asks_about_sales
+        and re.search(r"\b(?:top|highest|best)\b", normalized)
     ):
-        product = analysis.highest_revenue_product
-        if product is None:
+        if analysis.highest_revenue_product is not None:
+            product = analysis.highest_revenue_product
             return (
-                "Highest-revenue product is unavailable: "
-                f"{unavailable['highest_revenue_product']}"
+                f"{product.name} has the highest product revenue at "
+                f"{_format_number(product.revenue)}."
             )
-        return (
-            f"{product.name} has the highest product revenue at "
-            f"{_format_number(product.revenue)}."
-        )
 
-    if "city" in normalized and any(
-        word in normalized for word in ("revenue", "sales", "top", "highest", "best")
+    if (
+        "city" in normalized
+        and asks_about_sales
+        and re.search(r"\b(?:top|highest|best)\b", normalized)
     ):
-        city = analysis.highest_revenue_city
-        if city is None:
+        if analysis.highest_revenue_city is not None:
+            city = analysis.highest_revenue_city
             return (
-                "Highest-revenue city is unavailable: "
-                f"{unavailable['highest_revenue_city']}"
+                f"{city.name} has the highest city revenue at "
+                f"{_format_number(city.revenue)}."
             )
-        return (
-            f"{city.name} has the highest city revenue at "
-            f"{_format_number(city.revenue)}."
-        )
 
-    if any(word in normalized for word in ("date", "month", "trend", "over time")):
-        if analysis.revenue_over_time is None:
-            return f"Revenue over time is unavailable: {unavailable['revenue_over_time']}"
-        values = "; ".join(
-            f"{point.date}: {_format_number(point.revenue)}"
-            for point in analysis.revenue_over_time[:20]
+    asks_for_revenue_trend = bool(
+        re.search(r"\b(?:trend|over time)\b", normalized)
+        or (
+            re.search(r"\b(?:date|month)\b", normalized)
+            and re.search(r"\b(?:revenue|sales)\b", normalized)
         )
-        suffix = " (showing the first 20 periods)" if len(analysis.revenue_over_time) > 20 else ""
-        return f"Revenue over time: {values}{suffix}."
-
-    if "unit" in normalized:
-        if analysis.total_units_sold is None:
-            return f"Total units sold is unavailable: {unavailable['total_units_sold']}"
-        if re.search(r"\baverage|avg\b", normalized):
-            numeric_units = _numeric_column(frame, "Units_Sold").dropna()
-            if numeric_units.empty:
-                return "Average units sold per record is unavailable; no numeric values were found."
-            return (
-                "Average units sold per record: "
-                f"{_format_number(float(numeric_units.mean()))}."
+    )
+    if asks_for_revenue_trend:
+        if analysis.revenue_over_time is not None:
+            values = "; ".join(
+                f"{point.date}: {_format_number(point.revenue)}"
+                for point in analysis.revenue_over_time[:20]
             )
-        return f"Total units sold: {_format_number(analysis.total_units_sold)}."
+            suffix = " (showing the first 20 periods)" if len(analysis.revenue_over_time) > 20 else ""
+            return f"Revenue over time: {values}{suffix}."
 
-    if "row" in normalized or "column" in normalized or "field" in normalized:
+    if re.search(
+        r"\b(?:units?\s+sold|units?|quantit(?:y|ies))\b",
+        normalized,
+    ) and not re.search(r"\b(?:unit\s+(?:price|cost|weight))\b", normalized):
+        if analysis.total_units_sold is not None:
+            if re.search(r"\baverage|avg\b", normalized):
+                numeric_units = _numeric_column(frame, "Units_Sold").dropna()
+                if numeric_units.empty:
+                    return "Average units sold per record is unavailable; no numeric values were found."
+                return (
+                    "Average units sold per record: "
+                    f"{_format_number(float(numeric_units.mean()))}."
+                )
+            return f"Total units sold: {_format_number(analysis.total_units_sold)}."
+
+    if (
+        re.search(r"\b(?:how many|count|number of)\b", normalized)
+        and re.search(r"\b(?:rows?|columns?|fields?)\b", normalized)
+        and not _question_requires_query_plan(normalized)
+    ):
         return (
             f"This dataset has {len(frame.index)} rows and "
             f"{len(frame.columns)} columns."
@@ -1415,17 +1504,16 @@ def _answer_dataset_question(frame: pd.DataFrame, question: str) -> str | None:
         or "sales" in normalized
         or re.search(r"\border\s+value\b", normalized)
     ):
-        if analysis.total_revenue is None:
-            return f"Total revenue is unavailable: {unavailable['total_revenue']}"
-        if re.search(r"\baverage|avg\b", normalized):
-            numeric_revenue = _numeric_column(frame, "Total_Sales").dropna()
-            if numeric_revenue.empty:
-                return "Average revenue per record is unavailable; no numeric values were found."
-            return (
-                "Average revenue per record: "
-                f"{_format_number(float(numeric_revenue.mean()))}."
-            )
-        return f"Total revenue: {_format_number(analysis.total_revenue)}."
+        if analysis.total_revenue is not None:
+            if re.search(r"\baverage|avg\b", normalized):
+                numeric_revenue = _numeric_column(frame, "Total_Sales").dropna()
+                if numeric_revenue.empty:
+                    return "Average revenue per record is unavailable; no numeric values were found."
+                return (
+                    "Average revenue per record: "
+                    f"{_format_number(float(numeric_revenue.mean()))}."
+                )
+            return f"Total revenue: {_format_number(analysis.total_revenue)}."
 
     return _generic_numeric_question_answer(frame, question)
 
@@ -1436,6 +1524,29 @@ def _pandas_facts_for_question(
     history: list[dict[str, str]],
 ) -> str | None:
     normalized = " ".join(question.lower().split())
+    legacy_group_question = bool(
+        (
+            "Category" in frame.columns
+            and "Total_Sales" in frame.columns
+            and re.search(r"\bcategor(?:y|ies)\b", normalized)
+            and re.search(r"\b(?:revenue|sales)\b", normalized)
+        )
+        or (
+            "Department" in frame.columns
+            and re.search(r"\b(?:employee|employees|staff)\b", normalized)
+            and re.search(r"\bdepartment\b", normalized)
+            and re.search(r"\b(?:each|count|how many)\b", normalized)
+        )
+        or (
+            "Total_Sales" in frame.columns
+            and "Date" in frame.columns
+            and re.search(r"\b(?:revenue|sales)\b", normalized)
+            and re.search(r"\b(?:date|month|trend|over time)\b", normalized)
+        )
+    )
+    if _question_requires_query_plan(question) and not legacy_group_question:
+        return None
+
     query_words = _product_query_words(question)
     has_product_intent = bool(
         re.search(
@@ -1768,45 +1879,41 @@ def ask_dataset(
         normalized_question,
         history,
     )
-    if pandas_facts is not None:
-        answer = pandas_facts
-    else:
-        try:
-            try:
-                answer = answer_with_rag(
-                    dataset_id,
-                    source_fingerprint,
-                    normalized_question,
-                    None,
-                    history,
-                )
-            except RAGIndexNotFoundError:
-                logger.info(
-                    "Rebuilding dataset %s index with local embeddings",
-                    dataset_id,
-                )
-                context_documents, context_truncated = _dataset_context_chunks(
-                    frame,
-                    filename,
-                    _analyze_dataset(frame),
-                )
-                replace_dataset_index(
-                    dataset_id,
-                    source_fingerprint,
-                    context_documents,
-                    truncated=context_truncated,
-                )
-                answer = answer_with_rag(
-                    dataset_id,
-                    source_fingerprint,
-                    normalized_question,
-                    None,
-                    history,
-                )
-        except RAGIndexNotFoundError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        except RAGServiceError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
+    try:
+        needs_rag = pandas_facts is None
+        if needs_rag:
+            analysis = _analyze_dataset(frame)
+            plan = plan_dataset_question(
+                normalized_question,
+                analysis.profile.model_dump(mode="json"),
+                history,
+            )
+            pandas_facts = execute_dataset_query(frame, plan)
+            needs_rag = plan.action == "explain" or plan.needs_explanation
+
+        if needs_rag:
+            answer = _answer_with_dataset_rag(
+                dataset_id,
+                source_fingerprint,
+                filename,
+                frame,
+                normalized_question,
+                pandas_facts,
+                history,
+            )
+        else:
+            if pandas_facts is None:
+                raise DatasetQueryError("No exact result was produced for this query.")
+            answer = pandas_facts
+    except DatasetQueryError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Could not safely apply that query to this dataset: {exc}",
+        ) from exc
+    except RAGIndexNotFoundError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except RAGServiceError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     try:
         db.add_all(
@@ -1835,3 +1942,45 @@ def ask_dataset(
         ) from exc
 
     return DatasetQuestionResponse(answer=answer)
+
+
+def _answer_with_dataset_rag(
+    dataset_id: int,
+    source_fingerprint: str,
+    filename: str,
+    frame: pd.DataFrame,
+    question: str,
+    pandas_facts: str | None,
+    history: list[dict[str, str]],
+) -> str:
+    try:
+        return answer_with_rag(
+            dataset_id,
+            source_fingerprint,
+            question,
+            pandas_facts,
+            history,
+        )
+    except RAGIndexNotFoundError:
+        logger.info(
+            "Rebuilding dataset %s index with local embeddings",
+            dataset_id,
+        )
+        context_documents, context_truncated = _dataset_context_chunks(
+            frame,
+            filename,
+            _analyze_dataset(frame),
+        )
+        replace_dataset_index(
+            dataset_id,
+            source_fingerprint,
+            context_documents,
+            truncated=context_truncated,
+        )
+        return answer_with_rag(
+            dataset_id,
+            source_fingerprint,
+            question,
+            pandas_facts,
+            history,
+        )
