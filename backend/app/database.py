@@ -1,4 +1,5 @@
 import os
+import ssl
 from collections.abc import Generator
 from pathlib import Path
 
@@ -34,6 +35,13 @@ MYSQL_CREATE_DATABASE = _parse_boolean_setting(
 )
 
 
+def _mysql_connect_args() -> dict[str, ssl.SSLContext]:
+    if MYSQL_HOST.casefold() in {"127.0.0.1", "localhost", "::1"}:
+        return {}
+
+    return {"ssl": ssl.create_default_context()}
+
+
 def _mysql_url(database: str | None) -> URL:
     return URL.create(
         "mysql+pymysql",
@@ -45,7 +53,12 @@ def _mysql_url(database: str | None) -> URL:
     )
 
 
-engine = create_engine(_mysql_url(DATABASE_NAME), pool_pre_ping=True)
+engine = create_engine(
+    _mysql_url(DATABASE_NAME),
+    connect_args=_mysql_connect_args(),
+    pool_pre_ping=True,
+    pool_recycle=300,
+)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 
 
@@ -61,7 +74,12 @@ def create_database_if_not_exists() -> None:
     if not MYSQL_CREATE_DATABASE:
         return
 
-    server_engine = create_engine(_mysql_url(None), pool_pre_ping=True)
+    server_engine = create_engine(
+        _mysql_url(None),
+        connect_args=_mysql_connect_args(),
+        pool_pre_ping=True,
+        pool_recycle=300,
+    )
     try:
         quoted_database_name = server_engine.dialect.identifier_preparer.quote(
             DATABASE_NAME

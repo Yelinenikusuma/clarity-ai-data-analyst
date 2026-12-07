@@ -209,6 +209,55 @@ class DatasetUploadTests(unittest.TestCase):
             ],
         )
 
+    def test_student_dataset_metrics_use_detected_columns(self) -> None:
+        content = (
+            "Student_ID,Marks,Attendance\n"
+            "S-001,80,90\n"
+            "S-002,95,80\n"
+            "S-002,65,\n"
+        ).encode()
+
+        result = self.upload("students.csv", content)
+
+        self.assertEqual(result.analysis.total_revenue, None)
+        self.assertEqual(result.analysis.total_units_sold, None)
+        self.assertEqual(
+            result.analysis.student_metrics.model_dump(),
+            {
+                "total_students": 2,
+                "average_marks": 80.0,
+                "highest_marks": 95.0,
+                "average_attendance": 85.0,
+            },
+        )
+        self.assertIsNone(result.analysis.employee_metrics)
+
+    def test_employee_dataset_metrics_include_department_counts(self) -> None:
+        content = (
+            "Employee ID,Salary,Department\n"
+            "E-001,70000,Engineering\n"
+            "E-002,90000,Engineering\n"
+            "E-003,110000,Sales\n"
+        ).encode()
+
+        result = self.upload("employees.csv", content)
+
+        self.assertEqual(result.analysis.total_revenue, None)
+        self.assertEqual(result.analysis.total_units_sold, None)
+        self.assertIsNone(result.analysis.student_metrics)
+        self.assertEqual(
+            result.analysis.employee_metrics.model_dump(),
+            {
+                "total_employees": 3,
+                "average_salary": 90000.0,
+                "highest_salary": 110000.0,
+                "department_employee_counts": [
+                    {"department": "Engineering", "employee_count": 2},
+                    {"department": "Sales", "employee_count": 1},
+                ],
+            },
+        )
+
     def test_dataset_question_answers_use_uploaded_file_values(self) -> None:
         content = (
             "Category,Total_Sales,Units_Sold,Product\n"

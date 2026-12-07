@@ -72,6 +72,25 @@ class RevenueOverTimePoint(BaseModel):
     revenue: float
 
 
+class StudentAnalysisResponse(BaseModel):
+    total_students: int | None
+    average_marks: float | None
+    highest_marks: float | None
+    average_attendance: float | None
+
+
+class DepartmentEmployeeCount(BaseModel):
+    department: str
+    employee_count: int
+
+
+class EmployeeAnalysisResponse(BaseModel):
+    total_employees: int | None
+    average_salary: float | None
+    highest_salary: float | None
+    department_employee_counts: list[DepartmentEmployeeCount] | None
+
+
 class DatasetAnalysisResponse(BaseModel):
     total_revenue: float | None
     total_revenue_numeric_rows: int
@@ -81,6 +100,8 @@ class DatasetAnalysisResponse(BaseModel):
     revenue_over_time: list[RevenueOverTimePoint] | None
     highest_revenue_product: RankedRevenueResponse | None
     highest_revenue_city: RankedRevenueResponse | None
+    student_metrics: StudentAnalysisResponse | None
+    employee_metrics: EmployeeAnalysisResponse | None
     unavailable_metrics: dict[str, str]
 
 
@@ -227,6 +248,149 @@ def _numeric_column(frame: pd.DataFrame, column: str) -> pd.Series:
     return values.replace([float("inf"), float("-inf")], float("nan"))
 
 
+def _column_by_alias(frame: pd.DataFrame, aliases: tuple[str, ...]) -> str | None:
+    normalized_columns = {
+        re.sub(r"[^a-z0-9]", "", str(column).casefold()): str(column)
+        for column in frame.columns
+    }
+    return next(
+        (
+            normalized_columns[alias]
+            for alias in aliases
+            if alias in normalized_columns
+        ),
+        None,
+    )
+
+
+def _numeric_summary(
+    frame: pd.DataFrame,
+    column: str | None,
+) -> tuple[float | None, float | None, pd.Series]:
+    if column is None:
+        return None, None, pd.Series(dtype="float64")
+    values = _numeric_column(frame, column).dropna()
+    if values.empty:
+        return None, None, values
+    average = float(values.mean())
+    highest = float(values.max())
+    if not math.isfinite(average) or not math.isfinite(highest):
+        return None, None, pd.Series(dtype="float64")
+    return average, highest, values
+
+
+def _people_count(
+    frame: pd.DataFrame,
+    identity_column: str | None,
+    data_columns: tuple[str | None, ...],
+) -> int | None:
+    if identity_column is not None:
+        identities = frame[identity_column].dropna().astype("string").str.strip()
+        identities = identities.loc[identities.ne("")]
+        return int(identities.nunique())
+
+    available_columns = [column for column in data_columns if column is not None]
+    if not available_columns:
+        return None
+    has_data = frame[available_columns].notna().any(axis=1)
+    return int(has_data.sum())
+
+
+def _student_analysis(frame: pd.DataFrame) -> StudentAnalysisResponse | None:
+    student_id = _column_by_alias(
+        frame,
+        ("studentid", "studentnumber", "rollnumber", "rollno", "studentname"),
+    )
+    marks_column = _column_by_alias(
+        frame,
+        ("marks", "mark", "score", "examscore", "totalmarks", "finalscore"),
+    )
+    attendance_column = _column_by_alias(
+        frame,
+        ("attendance", "attendancepercentage", "attendancepercent", "attendancerate"),
+    )
+    if student_id is None and marks_column is None and attendance_column is None:
+        return None
+
+    average_marks, highest_marks, _ = _numeric_summary(frame, marks_column)
+    average_attendance, _, _ = _numeric_summary(frame, attendance_column)
+    return StudentAnalysisResponse(
+        total_students=_people_count(
+            frame,
+            student_id,
+            (marks_column, attendance_column),
+        ),
+        average_marks=average_marks,
+        highest_marks=highest_marks,
+        average_attendance=average_attendance,
+    )
+
+
+def _employee_analysis(frame: pd.DataFrame) -> EmployeeAnalysisResponse | None:
+    employee_id = _column_by_alias(
+        frame,
+        ("employeeid", "employeenumber", "staffid", "employee"),
+    )
+    employee_name = _column_by_alias(
+        frame,
+        ("employeename", "staffname", "fullname"),
+    )
+    identity_column = employee_id or employee_name
+    salary_column = _column_by_alias(
+        frame,
+        ("salary", "annualsalary", "monthlysalary", "basesalary", "compensation"),
+    )
+    department_column = _column_by_alias(
+        frame,
+        ("department", "dept", "departmentname"),
+    )
+    if identity_column is None and salary_column is None and department_column is None:
+        return None
+
+    average_salary, highest_salary, _ = _numeric_summary(frame, salary_column)
+    department_counts = None
+    if department_column is not None:
+        departments = (
+            frame[department_column]
+            .astype("string")
+            .fillna("Unspecified")
+            .str.strip()
+            .replace("", "Unspecified")
+        )
+        if identity_column is not None:
+            employee_ids = (
+                frame[identity_column].astype("string").str.strip()
+            )
+            valid_rows = employee_ids.notna() & employee_ids.ne("")
+            grouped = pd.DataFrame(
+                {"department": departments, "employee": employee_ids}
+            ).loc[valid_rows]
+            counts = grouped.groupby("department", sort=False)["employee"].nunique()
+        else:
+            counts = departments.value_counts(sort=False)
+        department_counts = [
+            DepartmentEmployeeCount(
+                department=str(department),
+                employee_count=int(count),
+            )
+            for department, count in counts.sort_values(
+                ascending=False,
+                kind="stable",
+            ).items()
+        ]
+
+    return EmployeeAnalysisResponse(
+        total_employees=_people_count(
+            frame,
+            identity_column,
+            (salary_column, department_column),
+        ),
+        average_salary=average_salary,
+        highest_salary=highest_salary,
+        department_employee_counts=department_counts,
+    )
+
+
 def _analyze_dataset(frame: pd.DataFrame) -> DatasetAnalysisResponse:
     unavailable_metrics: dict[str, str] = {}
 
@@ -282,6 +446,8 @@ def _analyze_dataset(frame: pd.DataFrame) -> DatasetAnalysisResponse:
         revenue_over_time=revenue_over_time,
         highest_revenue_product=highest_revenue_product,
         highest_revenue_city=highest_revenue_city,
+        student_metrics=_student_analysis(frame),
+        employee_metrics=_employee_analysis(frame),
         unavailable_metrics=unavailable_metrics,
     )
 

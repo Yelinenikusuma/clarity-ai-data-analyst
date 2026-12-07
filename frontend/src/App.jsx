@@ -122,6 +122,58 @@ function App() {
   const hasDataset = Boolean(uploadedDataset);
   const categoryRevenue = analysis?.category_revenue ?? [];
   const revenueOverTime = analysis?.revenue_over_time ?? [];
+  const departmentEmployeeCounts = analysis?.employee_metrics?.department_employee_counts ?? [];
+  const studentMetrics = analysis?.student_metrics;
+  const employeeMetrics = analysis?.employee_metrics;
+  const dashboardInsights = [];
+  if (analysis?.highest_revenue_product) {
+    dashboardInsights.push({
+      icon: <ArrowUpRight size={14} />,
+      title: "Highest-revenue product",
+      value: `${analysis.highest_revenue_product.name} · ${formatDashboardNumber(analysis.highest_revenue_product.revenue)}`,
+      tone: "purple-bullet",
+    });
+  }
+  if (analysis?.highest_revenue_city) {
+    dashboardInsights.push({
+      icon: <Check size={14} />,
+      title: "Highest-revenue city",
+      value: `${analysis.highest_revenue_city.name} · ${formatDashboardNumber(analysis.highest_revenue_city.revenue)}`,
+      tone: "green-bullet",
+    });
+  }
+  if (categoryRevenue[0]) {
+    dashboardInsights.push({
+      icon: <Users size={14} />,
+      title: "Top category by revenue",
+      value: `${categoryRevenue[0].category} · ${formatDashboardNumber(categoryRevenue[0].revenue)}`,
+      tone: "amber-bullet",
+    });
+  }
+  if (studentMetrics?.highest_marks != null) {
+    dashboardInsights.push({
+      icon: <ArrowUpRight size={14} />,
+      title: "Highest marks",
+      value: formatDashboardNumber(studentMetrics.highest_marks),
+      tone: "purple-bullet",
+    });
+  }
+  if (employeeMetrics?.highest_salary != null) {
+    dashboardInsights.push({
+      icon: <ArrowUpRight size={14} />,
+      title: "Highest salary",
+      value: formatDashboardNumber(employeeMetrics.highest_salary),
+      tone: "purple-bullet",
+    });
+  }
+  if (departmentEmployeeCounts[0]) {
+    dashboardInsights.push({
+      icon: <Users size={14} />,
+      title: "Largest department",
+      value: `${departmentEmployeeCounts[0].department} · ${formatDashboardNumber(departmentEmployeeCounts[0].employee_count)} employees`,
+      tone: "green-bullet",
+    });
+  }
 
   useEffect(() => {
     let active = true;
@@ -370,31 +422,36 @@ function App() {
           </section>
 
           <section className="metrics-grid" aria-label="Dataset summary">
-            <MetricCard title="Total revenue" value={hasDataset ? formatDashboardNumber(analysis?.total_revenue) : "—"} context={hasDataset ? analysis?.total_revenue == null ? analysis?.unavailable_metrics?.total_revenue ?? "Unavailable in this dataset" : "From this dataset" : "Upload a dataset"} icon={<BarChart3 size={18} />} iconTone="violet" />
-            <MetricCard title="Total units sold" value={hasDataset ? formatDashboardNumber(analysis?.total_units_sold) : "—"} context={hasDataset ? analysis?.total_units_sold == null ? analysis?.unavailable_metrics?.total_units_sold ?? "Unavailable in this dataset" : "From this dataset" : "Upload a dataset"} icon={<ShoppingBagIcon />} iconTone="blue" />
+            {(!hasDataset || analysis?.total_revenue != null) && <MetricCard title="Total revenue" value={hasDataset ? formatDashboardNumber(analysis.total_revenue) : "—"} context={hasDataset ? "From this dataset" : "Upload a dataset"} icon={<BarChart3 size={18} />} iconTone="violet" />}
+            {(!hasDataset || analysis?.total_units_sold != null) && <MetricCard title="Total units sold" value={hasDataset ? formatDashboardNumber(analysis.total_units_sold) : "—"} context={hasDataset ? "From this dataset" : "Upload a dataset"} icon={<ShoppingBagIcon />} iconTone="blue" />}
+            {studentMetrics?.total_students != null && <MetricCard title="Total students" value={formatDashboardNumber(studentMetrics.total_students)} context="Unique students in this dataset" icon={<Users size={18} />} iconTone="violet" />}
+            {studentMetrics?.average_marks != null && <MetricCard title="Average marks" value={formatDashboardNumber(studentMetrics.average_marks)} context="From available marks" icon={<BarChart3 size={18} />} iconTone="blue" />}
+            {studentMetrics?.highest_marks != null && <MetricCard title="Highest marks" value={formatDashboardNumber(studentMetrics.highest_marks)} context="Highest recorded mark" icon={<ArrowUpRight size={18} />} iconTone="amber" />}
+            {studentMetrics?.average_attendance != null && <MetricCard title="Average attendance" value={formatDashboardNumber(studentMetrics.average_attendance)} context="From available attendance values" icon={<Check size={18} />} iconTone="green" />}
+            {employeeMetrics?.total_employees != null && <MetricCard title="Total employees" value={formatDashboardNumber(employeeMetrics.total_employees)} context="Unique employees in this dataset" icon={<Users size={18} />} iconTone="violet" />}
+            {employeeMetrics?.average_salary != null && <MetricCard title="Average salary" value={formatDashboardNumber(employeeMetrics.average_salary)} context="From available salary values" icon={<BarChart3 size={18} />} iconTone="blue" />}
+            {employeeMetrics?.highest_salary != null && <MetricCard title="Highest salary" value={formatDashboardNumber(employeeMetrics.highest_salary)} context="Highest recorded salary" icon={<ArrowUpRight size={18} />} iconTone="amber" />}
             <MetricCard title="Rows" value={hasDataset ? totalRows.toLocaleString() : "—"} context={hasDataset ? "Uploaded data rows" : "Upload a dataset"} icon={<Database size={18} />} iconTone="amber" />
             <MetricCard title="Columns" value={hasDataset ? columns.length.toLocaleString() : "—"} context={hasDataset ? "Uploaded data columns" : "Upload a dataset"} icon={<LayoutDashboard size={18} />} iconTone="green" />
           </section>
 
-          <section className="analysis-grid">
-            <article className="card revenue-card">
+          {(revenueOverTime.length > 0 || categoryRevenue.length > 0 || departmentEmployeeCounts.length > 0) && <section className="analysis-grid">
+            {revenueOverTime.length > 0 && <article className="card revenue-card">
               <div className="card-header">
-                <div><h2>Revenue over time</h2><p>{revenueOverTime.length ? "Total_Sales grouped by Date" : "Based on the uploaded dataset"}</p></div>
-                {revenueOverTime.length > 0 && <span className="select-button">All dates</span>}
+                <div><h2>Revenue over time</h2><p>Total_Sales grouped by Date</p></div>
+                <span className="select-button">All dates</span>
               </div>
-              {revenueOverTime.length > 0 ? <>
+              <>
                 <div className="chart-legend"><span className="legend-dot purple-dot" />Revenue <span className="legend-muted">·</span><span className="legend-note">From Total_Sales</span></div>
                 <div className="revenue-chart">
                   <Line data={{ labels: revenueOverTime.map((point) => point.date), datasets: [{ data: revenueOverTime.map((point) => point.revenue), borderColor: palette.purple, backgroundColor: "rgba(115,87,232,.08)", borderWidth: 2.5, pointRadius: 0, pointHoverRadius: 5, pointHoverBackgroundColor: palette.purple, fill: true, tension: 0.4 }] }} options={lineOptions} />
                 </div>
                 <div className="chart-footer"><span>{revenueOverTime[0].date}</span><span>{revenueOverTime[revenueOverTime.length - 1].date}</span></div>
-              </> : <div className="dashboard-empty-chart">{hasDataset
-                ? `Unavailable: ${analysis?.unavailable_metrics?.revenue_over_time ?? "No Date and Total_Sales data is available."}`
-                : "Upload a dataset with Date and Total_Sales columns to view revenue over time."}</div>}
-            </article>
-            <article className="card category-card">
-              <div className="card-header"><div><h2>Revenue by category</h2><p>{categoryRevenue.length ? "Total_Sales grouped by Category" : "Based on the uploaded dataset"}</p></div></div>
-              {categoryRevenue.length > 0 ? <>
+              </>
+            </article>}
+            {categoryRevenue.length > 0 && <article className="card category-card">
+              <div className="card-header"><div><h2>Revenue by category</h2><p>Total_Sales grouped by Category</p></div></div>
+              <>
                 <div className="doughnut-wrap">
                   <Doughnut data={{ labels: categoryRevenue.map((item) => item.category), datasets: [{ data: categoryRevenue.map((item) => item.revenue), backgroundColor: categoryRevenue.map((_, index) => chartColors[index % chartColors.length]), borderWidth: 0, hoverOffset: 4 }] }} options={{ responsive: true, maintainAspectRatio: false, cutout: "76%", plugins: { legend: { display: false }, tooltip: { callbacks: { label: (context) => `${context.label}: ${formatDashboardNumber(context.raw)}` } } } }} />
                   <div className="doughnut-center"><strong>{formatCompactNumber(analysis?.total_revenue)}</strong><span>Total revenue</span></div>
@@ -402,11 +459,21 @@ function App() {
                 <div className="category-legend">
                   {categoryRevenue.map((item, index) => <LegendItem key={item.category} color={chartColors[index % chartColors.length]} label={item.category} value={formatDashboardNumber(item.revenue)} />)}
                 </div>
-              </> : <div className="dashboard-empty-chart">{hasDataset
-                ? `Unavailable: ${analysis?.unavailable_metrics?.category_revenue ?? "Category and Total_Sales data is unavailable."}`
-                : "Upload a dataset with Category and Total_Sales columns to view category revenue."}</div>}
-            </article>
-          </section>
+              </>
+            </article>}
+            {departmentEmployeeCounts.length > 0 && <article className="card category-card">
+              <div className="card-header"><div><h2>Employees by department</h2><p>Employee count grouped by department</p></div></div>
+              <>
+                <div className="doughnut-wrap">
+                  <Doughnut data={{ labels: departmentEmployeeCounts.map((item) => item.department), datasets: [{ data: departmentEmployeeCounts.map((item) => item.employee_count), backgroundColor: departmentEmployeeCounts.map((_, index) => chartColors[index % chartColors.length]), borderWidth: 0, hoverOffset: 4 }] }} options={{ responsive: true, maintainAspectRatio: false, cutout: "76%", plugins: { legend: { display: false }, tooltip: { callbacks: { label: (context) => `${context.label}: ${formatDashboardNumber(context.raw)} employees` } } } }} />
+                  <div className="doughnut-center"><strong>{formatCompactNumber(employeeMetrics?.total_employees)}</strong><span>Employees</span></div>
+                </div>
+                <div className="category-legend">
+                  {departmentEmployeeCounts.map((item, index) => <LegendItem key={item.department} color={chartColors[index % chartColors.length]} label={item.department} value={formatDashboardNumber(item.employee_count)} />)}
+                </div>
+              </>
+            </article>}
+          </section>}
 
           <section className="lower-grid">
             <article className="card dataset-card" id="dataset-card">
@@ -429,17 +496,19 @@ function App() {
               <div className="insight-topline"><span className="insight-icon"><Sparkles size={16} /></span><span>DATA INSIGHTS</span></div>
               <h2>What stands out</h2>
               <p className="insight-intro">{hasDataset ? `Calculated from ${totalRows.toLocaleString()} uploaded rows.` : "Upload a dataset to generate insights from your data."}</p>
-              {hasDataset ? <>
-                <DatasetInsight icon={<ArrowUpRight size={14} />} title="Highest-revenue product" value={analysis?.highest_revenue_product
-                  ? `${analysis.highest_revenue_product.name} · ${formatDashboardNumber(analysis.highest_revenue_product.revenue)}`
-                  : `Unavailable: ${analysis?.unavailable_metrics?.highest_revenue_product ?? "Product revenue is unavailable."}`} tone="purple-bullet" />
-                <DatasetInsight icon={<Check size={14} />} title="Highest-revenue city" value={analysis?.highest_revenue_city
-                  ? `${analysis.highest_revenue_city.name} · ${formatDashboardNumber(analysis.highest_revenue_city.revenue)}`
-                  : `Unavailable: ${analysis?.unavailable_metrics?.highest_revenue_city ?? "City revenue is unavailable."}`} tone="green-bullet" />
-                <DatasetInsight icon={<Users size={14} />} title="Top category by revenue" value={categoryRevenue[0]
-                  ? `${categoryRevenue[0].category} · ${formatDashboardNumber(categoryRevenue[0].revenue)}`
-                  : `Unavailable: ${analysis?.unavailable_metrics?.category_revenue ?? "Category revenue is unavailable."}`} tone="amber-bullet" />
-              </> : <div className="dashboard-empty-insight">Your product, city, and category insights will appear here after upload.</div>}
+              {dashboardInsights.length
+                ? dashboardInsights.slice(0, 3).map((insight) => (
+                  <DatasetInsight
+                    key={insight.title}
+                    icon={insight.icon}
+                    title={insight.title}
+                    value={insight.value}
+                    tone={insight.tone}
+                  />
+                ))
+                : <div className="dashboard-empty-insight">{hasDataset
+                  ? "No additional summary insights are available for this dataset."
+                  : "Insights from your dataset will appear here after upload."}</div>}
               <button className="text-button" onClick={() => document.getElementById("chat-card")?.scrollIntoView({ behavior: "smooth" })}>Ask about your data <ArrowUpRight size={14} /></button>
             </article>
           </section>

@@ -38,6 +38,8 @@ class DatabaseConfigurationTests(unittest.TestCase):
         with (
             patch.object(database, "MYSQL_USER", "local-user"),
             patch.object(database, "MYSQL_PASSWORD", "test-password"),
+            patch.object(database, "MYSQL_HOST", "127.0.0.1"),
+            patch.object(database, "MYSQL_PORT", 3306),
             patch.object(database, "MYSQL_CREATE_DATABASE", True),
             patch.object(database, "DATABASE_NAME", "analytics_prod"),
             patch("app.database.create_engine", return_value=server_engine) as create_engine,
@@ -47,7 +49,9 @@ class DatabaseConfigurationTests(unittest.TestCase):
 
         create_engine.assert_called_once_with(
             expected_url,
+            connect_args={},
             pool_pre_ping=True,
+            pool_recycle=300,
         )
         server_engine.dialect.identifier_preparer.quote.assert_called_once_with(
             "analytics_prod"
